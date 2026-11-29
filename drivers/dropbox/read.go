@@ -20,13 +20,14 @@ type nativeMetadata struct {
 	Symlink      *struct{}  `json:"symlink_info"`
 	Size         *int64     `json:"size"`
 	Modified     *time.Time `json:"server_modified"`
+	Revision     string     `json:"rev"`
 	Downloadable *bool      `json:"is_downloadable"`
 }
 
 type item struct {
-	ID, pathLower string
-	symlink       bool
-	meta          core.Metadata
+	ID, pathLower, revision string
+	symlink                 bool
+	meta                    core.Metadata
 }
 
 // FileMetadata is not a Metadata tagged union. Only typed file responses
@@ -43,7 +44,7 @@ func accept(m nativeMetadata, file bool) (item, error) {
 		strings.ContainsAny(m.ID, "/\\\r\n") || !core.ValidName(m.Name) {
 		return item{}, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid native item identity or name"))
 	}
-	f := item{ID: m.ID, pathLower: m.PathLower, symlink: m.Symlink != nil, meta: core.Metadata{Name: m.Name, Kind: core.Directory}}
+	f := item{ID: m.ID, pathLower: m.PathLower, revision: m.Revision, symlink: m.Symlink != nil, meta: core.Metadata{Name: m.Name, Kind: core.Directory}}
 	if tag == "file" {
 		if m.Size == nil || *m.Size < 0 {
 			return item{}, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid native file size"))
@@ -83,7 +84,7 @@ func (d *Driver) walk(ctx context.Context, p string) (item, error) {
 	if p == "/" {
 		return current, nil
 	}
-	for _, name := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+	for name := range strings.SplitSeq(strings.TrimPrefix(p, "/"), "/") {
 		if current.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
@@ -97,8 +98,12 @@ func (d *Driver) walk(ctx context.Context, p string) (item, error) {
 }
 
 func (d *Driver) lookup(ctx context.Context, parent item, name string) (item, error) {
+	request := struct {
+		IncludeDeleted bool   `json:"include_deleted"`
+		Path           string `json:"path"`
+	}{Path: childPath(parent, name)}
 	var native nativeMetadata
-	if err := d.rpc(ctx, "/files/get_metadata", map[string]any{"path": childPath(parent, name), "include_deleted": false}, &native); err != nil {
+	if err := d.rpc(ctx, "/files/get_metadata", request, &native); err != nil {
 		return item{}, err
 	}
 	found, err := accept(native, false)
@@ -130,13 +135,21 @@ func (d *Driver) Stat(ctx context.Context, p core.NativeAddress, selections ...c
 
 func (d *Driver) page(ctx context.Context, parent item, cursor string, n int) ([]core.Metadata, string, bool, error) {
 	route := "/files/list_folder"
-	argument := map[string]any{
-		"path": parent.ID, "recursive": false, "include_deleted": false,
-		"include_mounted_folders": true, "include_non_downloadable_files": true, "limit": min(n, 2000),
-	}
-	if cursor != "" {
+	var argument any
+	if cursor == "" {
+		argument = struct {
+			IncludeDeleted              bool   `json:"include_deleted"`
+			IncludeMountedFolders       bool   `json:"include_mounted_folders"`
+			IncludeNonDownloadableFiles bool   `json:"include_non_downloadable_files"`
+			Limit                       int    `json:"limit"`
+			Path                        string `json:"path"`
+			Recursive                   bool   `json:"recursive"`
+		}{IncludeMountedFolders: true, IncludeNonDownloadableFiles: true, Limit: min(n, 2000), Path: parent.ID}
+	} else {
 		route = "/files/list_folder/continue"
-		argument = map[string]any{"cursor": cursor}
+		argument = struct {
+			Cursor string `json:"cursor"`
+		}{Cursor: cursor}
 	}
 	var result struct {
 		Entries *[]nativeMetadata `json:"entries"`

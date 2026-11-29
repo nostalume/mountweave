@@ -16,7 +16,10 @@ func (d *Driver) destination(ctx context.Context, p string) (parent nativeFile, 
 		err = core.Fail(core.InvalidRequest, nil)
 		return
 	}
-	parent, err = d.resolveFolder(ctx, path.Dir(p))
+	parent, err = d.resolve(ctx, path.Dir(p))
+	if err == nil && parent.Type != "folder" {
+		err = core.Fail(core.NotDirectory, nil)
+	}
 	name = path.Base(p)
 	return
 }
@@ -107,6 +110,14 @@ func (d *Driver) Mkdir(ctx context.Context, pAddress core.NativeAddress) (core.C
 	_, change, err := d.createEntry(ctx, parent.ID, name, "folder", nil, nil)
 	return change, err
 }
+func (d *Driver) RemoveWithDisposition(ctx context.Context, address core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
+	if d.website != nil || options.Disposition != core.RemoveTrash || !options.When.Empty() ||
+		(options.Target != "" && options.Target != core.RemoveNonDirectory) {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
+	return d.removeFile(ctx, address, "/adrive/v1.0/openFile/recyclebin/trash")
+}
+
 func (d *Driver) Remove(ctx context.Context, pAddress core.NativeAddress, policies ...core.RemoveOptions) (core.Change, error) {
 	if len(policies) > 1 {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.InvalidRequest, nil)
@@ -117,6 +128,10 @@ func (d *Driver) Remove(ctx context.Context, pAddress core.NativeAddress, polici
 			return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
 		}
 	}
+	return d.removeFile(ctx, pAddress, openDeleteRoute)
+}
+
+func (d *Driver) removeFile(ctx context.Context, pAddress core.NativeAddress, openRoute string) (core.Change, error) {
 	if pAddress.Namespace() != core.TreeNamespace {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
 	}
@@ -132,11 +147,11 @@ func (d *Driver) Remove(ctx context.Context, pAddress core.NativeAddress, polici
 	}
 	// No native empty-directory condition is supplied; a prior listing cannot
 	// establish that condition against concurrent child creation.
-	// Website trash addresses the admitted file by ID, which preserves its type.
+	// The native mutation addresses the admitted file by ID, preserving its type.
 	if f.Type != "file" {
 		return unchanged, core.Fail(core.UnsupportedOperation, nil)
 	}
-	return d.deleteEntry(ctx, f.ID)
+	return d.removeEntry(ctx, f.ID, openRoute)
 }
 func (d *Driver) Relocate(ctx context.Context, sourceAddress, targetAddress core.NativeAddress, policies ...core.MoveOptions) (core.Change, error) {
 	if len(policies) > 1 {
@@ -201,4 +216,5 @@ func (d *Driver) Relocate(ctx context.Context, sourceAddress, targetAddress core
 
 var _ core.DirectoryMaker = (*Driver)(nil)
 var _ core.Remover = (*Driver)(nil)
+var _ core.DispositionRemover = (*Driver)(nil)
 var _ core.Relocator = (*Driver)(nil)

@@ -99,6 +99,13 @@ A valid short page ends the listing, while a service error, wrong account,
 wrong directory, or repeated full page is reported as a failure. The iterator
 retains just the current page position and preceding full-page identities.
 
+For the verified personal root (native folder ID `0`), an optional
+`ReadTrashPage` callback enables read-only recycle-bin listing. Each native
+record binds its own ID to its original path. When the record includes
+`server_mtime`, the recycle view reports it as deletion time. A short native page ends
+the listing. Repeated IDs in consecutive pages are rejected. Folder mounts
+cannot read the account-wide bin.
+
 An optional `ReadFile` callback takes the exact file selected from the directory.
 Use `WebsiteDownloadTarget` to verify the observed single-file grant and bind
 its first iframe request. The callback supplies the terminal HTTPS attachment.

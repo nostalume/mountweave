@@ -65,13 +65,22 @@ of an empty directory. Constructor observations do not become a permanent
 permission or encryption cache. Hidden/invalid parent state and malformed page
 bounds are reported without pretending that enumeration ended normally.
 
+The 115 Open account root and a website account root with a recycle-list
+session support read-only recycle-bin browsing with
+`Core.List` and the `Trash` query. A row whose original parent ID is the
+account root reports its original location. Other rows keep their name and
+type with an unknown original location. The native deletion-time field has
+no documented format, so the Driver leaves it absent. Mounts selecting a
+subdirectory return unsupported for this query. The website uses the verified
+recycle page and its native offset, page size, and count. [Open recycle list](https://open.115.com/doc/115开放平台/API列表/文件管理/回收站列表.md?raw=true) · [Website recycle bin](https://f.115.com/storage/recyclebin)
+
 ## Credentials and resource ownership
 
-`Client` is required and borrowed. Its transport authenticates only requests to
-`https://proapi.115.com`; the host owns authorization, token rotation and atomic
-credential persistence. The official refresh protocol rotates access and refresh
-tokens together and requires one refresh owner per authorization. This Driver
-does not introduce another token store, login flow or automatic retry loop.
+Supply a borrowed `Client` with its own authentication, or an `AccessToken`
+callback. The Driver uses the callback only for control requests to
+`https://proapi.115.com`. The host owns authorization, rotation and atomic
+credential persistence. The official refresh protocol rotates both tokens
+together and requires one refresh owner per authorization.
 
 `ContentClient` is independently borrowed and defaults to a fresh client, not a
 copy of the authenticated transport. The constructor rejects using the control

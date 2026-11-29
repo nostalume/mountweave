@@ -5,7 +5,7 @@ package guangyapan
 // renewal, and neither the ticket nor the native account identifier leaves the page.
 const browserCall = `(async q => {
 	const encode = value => JSON.stringify(value);
-	if (location.origin !== "https://www.guangyapan.com" || window !== window.top ||
+	if (location.origin !== "` + websiteOrigin + `" || window !== window.top ||
 		location.pathname.startsWith("/s/") || location.pathname.startsWith("/oauth")) return encode({sign_in:true});
 	const client = "aMe-8VSlkrbQXpUR";
 	try {

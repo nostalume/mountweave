@@ -19,6 +19,7 @@ const (
 	WebsiteLoginURL = "https://cloud.189.cn/web/login.html"
 	rootID          = "-11"
 	pageSize        = 60
+	trashPageSize   = 30
 	maxFileSize     = 1 << 30
 )
 
@@ -340,6 +341,22 @@ const websiteOperation = `(async input => {
 			const files = native.fileList.map(x => ({id:id(x.id),name:x.name,folder:false,
 				size:Number.isSafeInteger(x.size) ? x.size : null}));
 			return reply({account,folder:input.id,page:input.page,count:native.count,items:folders.concat(files)});
+		}
+		if (input.operation === "recycle-list") {
+			const page = await get("/api/portal/listRecycleBinFilesV3.action", {
+				family:false, pageNum:input.page, pageSize:30, iconOption:1
+			});
+			if (page?.success !== true) return fail(page);
+			if (!Number.isSafeInteger(page.count) || !Array.isArray(page.fileList) ||
+				!Array.isArray(page.folderList) || page.fileList.length + page.folderList.length > 30)
+				return fail(null);
+			const folders = page.folderList.map(x => ({id:id(x.id),name:x.name,folder:true}));
+			const files = page.fileList.map(x => {
+				const size = x.size ?? x.fileSize;
+				return {id:id(x.id ?? x.fileId),name:x.name ?? x.fileName,folder:false,
+					size:Number.isSafeInteger(size) ? size : null};
+			});
+			return reply({account,folder:input.id,page:input.page,count:page.count,items:folders.concat(files)});
 		}
 		if (input.operation === "rename" || input.operation === "recycle" || input.operation === "recycle-status") {
 			if (typeof client.post !== "function") return reply({error:"adapter_unavailable"});

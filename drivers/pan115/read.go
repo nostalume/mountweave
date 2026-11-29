@@ -146,7 +146,7 @@ func (d *Driver) resolve(ctx context.Context, p string) (item, error) {
 	if p == "/" {
 		return current, nil
 	}
-	for _, name := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+	for name := range strings.SplitSeq(strings.TrimPrefix(p, "/"), "/") {
 		remaining := d.resolvePages
 		if current.Encrypted != nil && *current.Encrypted != 0 {
 			return item{}, core.Fail(core.UnsupportedOperation, errors.New("encrypted directory contents are not available"))
@@ -209,22 +209,23 @@ func (d *Driver) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterat
 }
 
 type iterator struct {
-	d            *Driver
-	parent       string
-	readable     bool
-	offset       int64
-	life         context.Context
-	cancel       context.CancelFunc
-	mu           sync.Mutex
-	done, closed bool
-	failed       error
+	d                *Driver
+	parent           string
+	readable, trash  bool
+	previousTrashIDs map[string]struct{}
+	offset           int64
+	life             context.Context
+	cancel           context.CancelFunc
+	mu               sync.Mutex
+	done, closed     bool
+	failed           error
 }
 
 func (i *iterator) Close() error {
 	i.cancel()
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.closed = true
+	i.closed, i.previousTrashIDs = true, nil
 	return nil
 }
 func (i *iterator) Next(ctx context.Context, n int) (items []core.Metadata, err error) {
@@ -254,6 +255,9 @@ func (i *iterator) Next(ctx context.Context, n int) (items []core.Metadata, err 
 			i.failed = err
 		}
 	}()
+	if i.trash {
+		return i.nextTrash(call, n)
+	}
 	page, err := i.d.readPage(call, i.parent, i.offset, n)
 	if err != nil {
 		return nil, err
@@ -265,9 +269,14 @@ func (i *iterator) Next(ctx context.Context, n int) (items []core.Metadata, err 
 	for _, f := range page.Data {
 		items = append(items, f.meta)
 	}
-	i.offset += int64(len(page.Data))
-	i.done = i.offset == *page.Count
+	return i.advance(items, *page.Count)
+}
+
+func (i *iterator) advance(items []core.Metadata, total int64) ([]core.Metadata, error) {
+	i.offset += int64(len(items))
+	i.done = i.offset == total
 	if i.done {
+		i.previousTrashIDs = nil
 		return items, io.EOF
 	}
 	return items, nil

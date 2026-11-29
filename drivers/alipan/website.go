@@ -180,12 +180,20 @@ func (a WebsiteAccount) Open(ctx context.Context, rootID, rootPath string, clien
 	return &websiteDriver{d}, root, nil
 }
 
+// CheckBinding verifies that the saved account and drive match this sign-in.
+func (a WebsiteAccount) CheckBinding(accountID, driveID string) error {
+	if a.ID != accountID || a.ResourceDrive != driveID {
+		return core.Fail(core.UpstreamAccessDenied, ErrWebsiteBindingMismatch)
+	}
+	return nil
+}
+
 // OpenBound reopens a saved directory with its account and resource-drive
 // identity. A nil write configuration selects read-only access. The caller
 // retains release on failure.
 func (a WebsiteAccount) OpenBound(ctx context.Context, accountID, driveID, rootID string, write *WebsiteWriteOptions, client *http.Client, release func() error) (core.Driver, error) {
-	if a.ID != accountID || a.ResourceDrive != driveID {
-		return nil, core.Fail(core.UpstreamAccessDenied, ErrWebsiteBindingMismatch)
+	if err := a.CheckBinding(accountID, driveID); err != nil {
+		return nil, err
 	}
 	if write != nil {
 		return a.OpenWritable(ctx, rootID, *write, client, release)
@@ -243,6 +251,37 @@ func (a WebsiteAccount) checkRootIdentity(ctx context.Context, rootID string) er
 		return core.Fail(core.NotDirectory, nil)
 	}
 	return nil
+}
+
+// WebsiteRoot identifies a directory and the account and resource drive that
+// own its saved binding.
+type WebsiteRoot struct {
+	Account, DriveID, RootID string
+}
+
+// CheckRoots verifies a retained session before replacing the authorization
+// shared by saved mounts. Each distinct directory is probed once, with the
+// selected directory checked last.
+func (a WebsiteAccount) CheckRoots(ctx context.Context, selected WebsiteRoot, shared []WebsiteRoot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := a.CheckBinding(selected.Account, selected.DriveID); err != nil {
+		return err
+	}
+	checked := map[string]bool{selected.RootID: true}
+	for _, root := range shared {
+		if err := a.CheckBinding(root.Account, root.DriveID); err != nil {
+			return core.Fail(core.InvalidRequest, ErrWebsiteBindingMismatch)
+		}
+		if !checked[root.RootID] {
+			if err := a.CheckRoot(ctx, root.RootID); err != nil {
+				return err
+			}
+			checked[root.RootID] = true
+		}
+	}
+	return a.CheckRoot(ctx, selected.RootID)
 }
 
 // CheckRoot verifies a second folder using a retained session, without owning it.

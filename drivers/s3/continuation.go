@@ -179,7 +179,7 @@ func (w *multipartWrite) run(ctx context.Context, p core.NativeAddress, input io
 	if !durable || w.state.Confirmed < count {
 		lease, err = d.buffer.Acquire(ctx, d.opts.PartSize, count-w.state.Confirmed)
 		if err != nil {
-			return result, inputError(err)
+			return result, upload.MultipartInputError(err)
 		}
 		defer lease.Release()
 	}
@@ -273,7 +273,7 @@ func (w *multipartWrite) run(ctx context.Context, p core.NativeAddress, input io
 			e = errors.Join(e, ranges.Close())
 		}
 		if e != nil {
-			return result, inputError(e)
+			return result, upload.MultipartInputError(e)
 		}
 		if !durable {
 			count = sent

@@ -34,6 +34,18 @@ lookup and a separate download grant. [S3](../drivers/s3/README.md) shows litera
 object keys and native conditions. [Quark](../drivers/quark/README.md) shows how
 a host supplies an authenticated website session and owns profile management.
 
+## Shared responsibilities
+
+| Function | Shared code | Source-specific decisions |
+| --- | --- | --- |
+| Authorization and binding | The host owns saved authorization records and leases. The rotating credential source owns its checkpoint and writer lifetime. | Drivers identify the account, permitted roots and credential recipients. |
+| Lookup and listing | [`childscan`](../drivers/internal/childscan/scan.go) handles exact-name ambiguity and cancellable page calls. Core owns public cursors. | Drivers interpret native page tokens, end signals and item identity. |
+| Reading and cleanup | [`httpcontent`](../drivers/internal/httpcontent/content.go) handles terminal download status, body and range verification, HTTP isolation, and retrying failed response closes. | Drivers confirm download grants and decide where credentials and redirects are allowed. |
+| Write and publish | [`upload`](../drivers/internal/upload) owns input, staging, memory budgets, streaming multipart framing and shared input errors. [`onedrive`](../drivers/internal/onedrive/upload.go) handles confirmed ranges for compatible upload sessions. | Drivers interpret name conflicts, native completion receipts and compensation. |
+
+Reuse a shared operation when its inputs, failure behavior and resource
+lifetime apply to the source. Verify differences in its existing fixture.
+
 ## Change and verify a source
 
 For a pagination change, begin in the source's iterator. Compare the native

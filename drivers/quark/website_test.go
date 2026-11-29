@@ -28,6 +28,7 @@ func TestWebsiteRead(t *testing.T) {
 	var recycleApplies bool
 	var duringRecycle context.CancelFunc
 	pageOverrides := make(map[int]string)
+	listTotal, listCalls := websitePageSize+1, 0
 	call := func(callCtx context.Context, script string, args json.RawMessage) (json.RawMessage, error) {
 		switch script {
 		case websiteFileRequest:
@@ -73,11 +74,12 @@ func TestWebsiteRead(t *testing.T) {
 			if request.Parent != "0" || request.Size != websitePageSize || request.Account != account {
 				t.Fatalf("unexpected list request: %+v", request)
 			}
+			listCalls++
 			if override := pageOverrides[request.Page]; override != "" {
 				return json.RawMessage(override), nil
 			}
-			code, total := 0, websitePageSize+1
-			reply := websiteReply{Account: account, HTTP: 200, Code: &code, Page: request.Page, Total: &total, Items: rows}
+			code := 0
+			reply := websiteReply{Account: account, HTTP: 200, Code: &code, Page: request.Page, Total: &listTotal, Items: rows}
 			if request.Page == 2 {
 				reply.Items = []websiteItem{{FID: "selected", Parent: "0", Name: "original.txt", File: &file, Size: &size}}
 			}
@@ -191,6 +193,27 @@ func TestWebsiteRead(t *testing.T) {
 			t.Fatalf("accepted invalid pagination: %v", err)
 		}
 	}
+	delete(pageOverrides, 2)
+
+	listTotal++
+	cursor := &websiteListing{driver: d, parent: rootFID}
+	before := listCalls
+	if files, err := cursor.next(ctx); err != nil || len(files) != websitePageSize {
+		t.Fatalf("first page for rollback check: %d, %v", len(files), err)
+	}
+	page := `{"http":200,"account":"` + account + `","code":0,"page":2,"total":52,"items":[{"fid":"selected","file":true,"size":6,"file_name":"original.txt"},`
+	pageOverrides[2] = page + `{"fid":"dir-0","dir":true,"file_name":"duplicate"}]}`
+	for range 2 {
+		if files, err := cursor.next(ctx); len(files) != 0 || core.CodeOf(err) != core.InvalidUpstreamResponse {
+			t.Fatalf("lost duplicate protection after failure: %d, %v", len(files), err)
+		}
+	}
+	pageOverrides[2] = page + `{"fid":"corrected","dir":true,"file_name":"folder"}]}`
+	files, err := cursor.next(ctx)
+	if err != io.EOF || len(files) != 2 || files[0].fid != "selected" || listCalls-before != 4 {
+		t.Fatalf("malformed page left stale identities: %d, %v, calls=%d", len(files), err, listCalls-before)
+	}
+	listTotal--
 	delete(pageOverrides, 2)
 	for _, receipt := range []string{
 		`{"fid":"different","size":6,"download_url":"` + signed + `"}`,

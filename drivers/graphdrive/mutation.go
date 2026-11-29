@@ -75,3 +75,47 @@ func (d *Driver) Mkdir(ctx context.Context, target core.NativeAddress) (core.Cha
 }
 
 var _ core.DirectoryMaker = (*Driver)(nil)
+
+func (d *Driver) RemoveWithDisposition(ctx context.Context, target core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
+	unchanged := core.Change{Effect: core.Unchanged}
+	if d.readOnly || target.Namespace() != core.TreeNamespace || options.Disposition != core.RemoveTrash ||
+		!options.When.Empty() || (options.Target != "" && options.Target != core.RemoveNonDirectory) {
+		return unchanged, core.Fail(core.UnsupportedOperation, nil)
+	}
+	if target.Value() == "/" || !core.ValidName(d.opts.DriveID) {
+		return unchanged, core.Fail(core.InvalidRequest, nil)
+	}
+	file, err := d.resolve(ctx, target.Value())
+	if err != nil {
+		return unchanged, err
+	}
+	if file.File == nil {
+		return unchanged, core.Fail(core.NotFile, nil)
+	}
+	if !core.ValidName(file.ID) {
+		return unchanged, core.Fail(core.InvalidUpstreamResponse, nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return unchanged, err
+	}
+	route := "/drives/" + url.PathEscape(d.opts.DriveID) + "/items/" + url.PathEscape(file.ID)
+	unknown := core.Change{Effect: core.Unknown}
+	response, err := d.apiRequest(ctx, http.MethodDelete, d.apiURL(route), nil, "", 0)
+	if err != nil {
+		return unknown, err
+	}
+	if response.StatusCode == http.StatusNoContent {
+		return core.Change{Effect: core.Applied}, d.closeBody(response.Body)
+	}
+	if response.StatusCode < 400 {
+		return unknown, core.Fail(core.InvalidUpstreamResponse, d.closeBody(response.Body))
+	}
+	failure, cleanup := d.responseFailure(response)
+	err = errors.Join(failure, cleanup)
+	if response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500 {
+		return unknown, err
+	}
+	return unchanged, err
+}
+
+var _ core.DispositionRemover = (*Driver)(nil)

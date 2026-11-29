@@ -209,7 +209,7 @@ func (d *Driver) do(req *http.Request) (*http.Response, bool, error) {
 		if response != nil {
 			err = errors.Join(err, d.closeBody(response.Body, private))
 		}
-		err = failedEOF(err)
+		err = httpcontent.FailedEOF(err)
 		if private {
 			err = sessionIOError(err)
 		}
@@ -253,7 +253,7 @@ func (d *Driver) readBody(response *http.Response, private bool) ([]byte, error)
 		return nil, core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, d.limit+1))
-	err = failedEOF(err)
+	err = httpcontent.FailedEOF(err)
 	if private && err != nil {
 		err = sessionIOError(err)
 	}
@@ -391,34 +391,6 @@ func (d *Driver) failure(response *http.Response, style failureStyle) (string, e
 	return native.Tag, err
 }
 
-// Failed I/O EOF is not successful enumeration. Preserve the diagnostic and
-// independent causes while removing only failed EOF leaves from its error tree.
-func failedEOF(err error) error {
-	if !errors.Is(err, io.EOF) {
-		return err
-	}
-	causes := []error{errors.New(err.Error())}
-	var collect func(error)
-	collect = func(cause error) {
-		if !errors.Is(cause, io.EOF) {
-			causes = append(causes, cause)
-			return
-		}
-		switch failure := cause.(type) {
-		case interface{ Unwrap() []error }:
-			for _, child := range failure.Unwrap() {
-				collect(child)
-			}
-		case interface{ Unwrap() error }:
-			collect(failure.Unwrap())
-		default:
-			causes = append(causes, io.ErrUnexpectedEOF)
-		}
-	}
-	collect(err)
-	return core.Fail(core.CodeOf(err), errors.Join(causes...))
-}
-
 // Session I/O errors can include private request headers in transport messages.
 func sessionIOError(err error) error {
 	causes := []error{errors.New("Dropbox upload session I/O failed")}
@@ -434,7 +406,7 @@ func (d *Driver) closeBody(body io.Closer, private bool) error {
 	if body == nil {
 		return nil
 	}
-	err := failedEOF(body.Close())
+	err := httpcontent.FailedEOF(body.Close())
 	if err != nil {
 		d.mu.Lock()
 		d.failed = append(d.failed, responseCleanup{body, private})

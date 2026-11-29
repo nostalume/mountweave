@@ -204,7 +204,7 @@ type entry struct {
 
 type listing struct {
 	d              *Driver
-	parent, cursor string
+	parent, cursor string // An empty parent selects the personal recycle bin.
 	pageSize       int
 	done, closed   bool
 }
@@ -216,12 +216,17 @@ func (i *listing) next(ctx context.Context) ([]entry, error) {
 	if i.done {
 		return nil, io.EOF
 	}
+	trash := i.parent == ""
+	route := "list"
+	if trash {
+		route = "recyclebin/list"
+	}
 	type pageInfo struct {
 		Size   int    `json:"pageSize"`
 		Cursor string `json:"pageCursor,omitempty"`
 	}
 	req := struct {
-		Parent string   `json:"parentFileId"`
+		Parent string   `json:"parentFileId,omitempty"`
 		Page   pageInfo `json:"pageInfo"`
 	}{i.parent, pageInfo{i.pageSize, i.cursor}}
 	var page struct {
@@ -232,10 +237,11 @@ func (i *listing) next(ctx context.Context) ([]entry, error) {
 			Type     string       `json:"type"`
 			Size     *json.Number `json:"size"`
 			Modified string       `json:"updatedAt"`
+			Trashed  string       `json:"trashedAt"`
 		} `json:"items"`
 		Cursor string `json:"nextPageCursor"`
 	}
-	if err := i.d.call(ctx, "list", req, &page); err != nil {
+	if err := i.d.call(ctx, route, req, &page); err != nil {
 		return nil, err
 	}
 	if page.Items == nil || len(page.Items) > i.pageSize || (page.Cursor != "" && page.Cursor == i.cursor) || len(page.Cursor) > 4096 {
@@ -243,7 +249,8 @@ func (i *listing) next(ctx context.Context) ([]entry, error) {
 	}
 	list := make([]entry, 0, len(page.Items))
 	for _, item := range page.Items {
-		if item.ID == "" || item.ID == rootID || item.ID == i.parent || len(item.ID) > 64 || item.Parent != "" && item.Parent != i.parent {
+		if item.ID == "" || item.ID == rootID || item.ID == i.parent || len(item.ID) > 64 ||
+			!trash && item.Parent != "" && item.Parent != i.parent {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Mobile Cloud child identity"))
 		}
 		if !core.ValidName(item.Name) {
@@ -265,7 +272,11 @@ func (i *listing) next(ctx context.Context) ([]entry, error) {
 		default:
 			return nil, core.Fail(core.InvalidUpstreamResponse, nil)
 		}
-		if stamp, err := time.Parse(time.RFC3339Nano, item.Modified); err == nil {
+		if trash {
+			if stamp, err := time.Parse(time.RFC3339Nano, item.Trashed); err == nil {
+				m.Recycle = &core.RecycleInfo{DeletedAt: &stamp}
+			}
+		} else if stamp, err := time.Parse(time.RFC3339Nano, item.Modified); err == nil {
 			m.ModifiedAt = &stamp
 		}
 		list = append(list, entry{item.ID, m})
@@ -377,6 +388,17 @@ func (d *Driver) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterat
 		return nil, core.Fail(core.NotDirectory, nil)
 	}
 	return &listing{d: d, parent: dir.id}, nil
+}
+
+// EnumerateTrash lists the recycle bin of a verified personal website root.
+func (d *Driver) EnumerateTrash(ctx context.Context, at core.NativeAddress) (core.Iterator, error) {
+	if err := d.check(ctx); err != nil {
+		return nil, err
+	}
+	if at != core.NativePath("/") || d.root.id != rootID || d.website.Call == nil {
+		return nil, core.Fail(core.UnsupportedOperation, nil)
+	}
+	return &listing{d: d, pageSize: 100}, nil
 }
 
 func (d *Driver) Open(ctx context.Context, address core.NativeAddress, o core.OpenOptions) (core.Opened, error) {

@@ -24,7 +24,9 @@ var (
 	ErrWebsiteSignIn = errors.New("LanZou sign-in expired")
 	// ErrWebsiteBindingMismatch reports a directory response from a different account.
 	ErrWebsiteBindingMismatch = errors.New("LanZou sign-in does not match the mounted account")
-	accountPattern            = regexp.MustCompile("^[1-9][0-9]{0,18}$")
+	// ErrWebsiteAccountUnverified reports that a signed-in page did not identify its account.
+	ErrWebsiteAccountUnverified = errors.New("LanZou did not identify the mounted account")
+	accountPattern              = regexp.MustCompile("^[1-9][0-9]{0,18}$")
 )
 
 // WebsiteCall evaluates a LanZou page function with a JSON argument.
@@ -35,7 +37,7 @@ type lanZouEntry struct {
 	meta core.Metadata
 }
 
-// Driver provides read-only access to a verified LanZou folder.
+// Driver provides access to a verified LanZou folder.
 type Driver struct {
 	call         WebsiteCall
 	download     Download
@@ -90,6 +92,8 @@ func (d *Driver) page(ctx context.Context, request lanZouPageRequest) ([]lanZouE
 		return nil, "", core.Fail(core.InvalidUpstreamResponse, nil)
 	case reply.Account != "" && !accountPattern.MatchString(reply.Account):
 		return nil, "", core.Fail(core.InvalidUpstreamResponse, nil)
+	case d.account != "" && reply.Account == "":
+		return nil, "", core.Fail(core.UpstreamAccessDenied, ErrWebsiteAccountUnverified)
 	case d.account != "" && d.account != reply.Account:
 		return nil, "", core.Fail(core.UpstreamAccessDenied, ErrWebsiteBindingMismatch)
 	case reply.End && len(reply.Entries) == 0:
@@ -162,7 +166,7 @@ func (i *lanZouListing) next(ctx context.Context) ([]lanZouEntry, error) {
 		return nil, err
 	}
 	if len(items) == 0 {
-		i.done = true
+		i.done, i.seenPages = true, nil
 		return nil, io.EOF
 	}
 	if i.seenPages == nil {
@@ -213,7 +217,7 @@ func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (lanZo
 		return found, nil
 	}
 	left := 200
-	for _, name := range strings.Split(p[1:], "/") {
+	for name := range strings.SplitSeq(p[1:], "/") {
 		if found.meta.Kind != core.Directory {
 			return lanZouEntry{}, core.Fail(core.NotDirectory, nil)
 		}
@@ -226,13 +230,12 @@ func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (lanZo
 			left--
 			items, err := list.next(ctx)
 			for _, item := range items {
-				if item.meta.Name != name {
-					continue
+				if item.meta.Name == name {
+					if found.id != "" {
+						return lanZouEntry{}, core.Fail(core.PathAmbiguous, nil)
+					}
+					found = item
 				}
-				if found.id != "" {
-					return lanZouEntry{}, core.Fail(core.PathAmbiguous, nil)
-				}
-				found = item
 			}
 			if err == io.EOF {
 				break
@@ -291,18 +294,19 @@ const lanZouDirectoryRequest = `async ({task, folder, page}) => {
 		return '{"sign_in":true}';
 	if ((task !== 5 && task !== 47) || !/^(?:-1|[1-9][0-9]{0,18})$/.test(folder)) return "{}";
 	const target = new URL("/doupload.php", location.origin);
-	// Keep routing values from the site's own request inside the same page and origin.
-	const existingRoute = () => performance.getEntriesByType("resource").map(e => new URL(e.name))
-		.filter(u => u.origin === target.origin && u.pathname === target.pathname).at(-1);
-	let ownRequest = existingRoute();
+	` + lanZouManager + lanZouRoute + lanZouJSON + `
+	// The file manager normally lives in the same-origin iframe. Older pages
+	// may issue directory requests in the top document.
+	const directoryRoute = () => observedRoute(manager() ?? window);
+	let ownRequest = directoryRoute();
 	for (let i=0;!ownRequest && i<8;i++) {
 		await new Promise(resolve => setTimeout(resolve,150));
-		ownRequest = existingRoute();
+		ownRequest = directoryRoute();
 	}
-	for (const key of ["uid","vei"]) {
-		const value = ownRequest?.searchParams.get(key);
-		if (value && value.length <= 128) target.searchParams.set(key, value);
-	}
+	const account = ownRequest?.searchParams.get("uid") ?? "";
+	const vei = ownRequest?.searchParams.get("vei");
+	if (account) target.searchParams.set("uid", account);
+	if (vei && vei.length <= 128) target.searchParams.set("vei", vei);
 	const form = new URLSearchParams({task, folder_id:folder});
 	if (task === 5) form.set("pg", page);
 	try {
@@ -310,18 +314,9 @@ const lanZouDirectoryRequest = `async ({task, folder, page}) => {
 			redirect:"error", headers:{"Accept":"application/json","X-Requested-With":"XMLHttpRequest"},
 			signal:AbortSignal.timeout(6500)});
 		if (!res.ok) return JSON.stringify({http:res.status});
-		const reader=res.body?.getReader();
-		if (!reader) return "{}";
-		let size=0, text="";
-		const decoder = new TextDecoder();
-		for (;;) {
-			const {value, done} = await reader.read();
-			if (done) break;
-			size+=value.length;
-			if (size>1048576) { await reader.cancel(); return '{"oversize":true}'; }
-			text+=decoder.decode(value,{stream:true});
-		}
-		const data=JSON.parse(text+decoder.decode());
+		const {data, oversize} = await readJSON(res, 1048576);
+		if (oversize) return '{"oversize":true}';
+		if (!data) return "{}";
 		const pending = Array.isArray(data?.text);
 		const end = !pending && String(data?.info) === "0" &&
 			(data?.text == null || data.text === "");
@@ -333,8 +328,7 @@ const lanZouDirectoryRequest = `async ({task, folder, page}) => {
 					name:task === 47 ? row?.name : row?.name_all};
 			});
 		}
-		const account = target.searchParams.get("uid") || "";
-		return JSON.stringify({code:data?.zt, entries, end, account:/^[1-9][0-9]{0,18}$/.test(account) ? account : ""});
+		return JSON.stringify({code:data?.zt, entries, end, account});
 	} catch {
 		return "{}";
 	}

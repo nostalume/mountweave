@@ -38,6 +38,7 @@ func TestWebsiteMountBindingPaginationAndOrdinaryBody(t *testing.T) {
 	wrongParent := false
 	denied := false
 	wrongAccount := false
+	var rejectedOperation string
 	var mkdirCode int
 	var mkdirParent string
 	fileName := "sample.zip"
@@ -56,7 +57,7 @@ func TestWebsiteMountBindingPaginationAndOrdinaryBody(t *testing.T) {
 		if script == "" || (q.Operation != "account" && q.Account != account) {
 			t.Fatal("website request lost its account binding")
 		}
-		if wrongAccount {
+		if wrongAccount || q.Operation == rejectedOperation {
 			return json.RawMessage(`{"Mismatch":true}`), nil
 		}
 		switch q.Operation {
@@ -214,13 +215,28 @@ func TestWebsiteMountBindingPaginationAndOrdinaryBody(t *testing.T) {
 		t.Fatalf("bound rename did not complete: %+v %v", result, err)
 	}
 	directory := core.NativePath("/folder")
+	for _, tc := range []struct {
+		operation string
+		effect    core.Effect
+		calls     int
+	}{
+		{"move", core.Unchanged, 0},
+		{"move-status", core.Unknown, 1},
+	} {
+		rejectedOperation = tc.operation
+		name, result, err := d.RelocateInto(ctx, renamed, directory)
+		if name != "" || result.Effect != tc.effect || !errors.Is(err, guangyapan.ErrWebsiteBindingMismatch) || moveCalls != tc.calls {
+			t.Fatalf("%s account rejection returned the wrong effect: %q %+v %v", tc.operation, name, result, err)
+		}
+	}
+	rejectedOperation = ""
 	if name, result, err := d.RelocateInto(ctx, renamed, directory); name != "" || result.Effect != core.Unknown ||
-		core.CodeOf(err) != core.InvalidUpstreamResponse || moveCalls != 1 {
+		core.CodeOf(err) != core.InvalidUpstreamResponse || moveCalls != 2 {
 		t.Fatalf("a different task confirmed the move: %q %+v %v", name, result, err)
 	}
 	wrongTask = false
 	if name, result, err := d.RelocateInto(ctx, renamed, directory); name != "renamed (1).zip" ||
-		result.Effect != core.Applied || err != nil || moveCalls != 2 {
+		result.Effect != core.Applied || err != nil || moveCalls != 3 {
 		t.Fatalf("directory move did not return the allocated name: %q %+v %v", name, result, err)
 	}
 	if err := errors.Join(d.Close(), d.Close()); err != nil || releases != 1 {

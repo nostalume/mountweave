@@ -2,6 +2,7 @@ package pan115cdp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chromedp/chromedp"
 	core "github.com/nostalume/mountweave"
@@ -26,6 +28,8 @@ func TestWebsitePageAndOpen(t *testing.T) {
 	var insecureRedirect atomic.Bool
 	var originalRequests, recycleRequests atomic.Int32
 	var applyRecycle, recycled atomic.Bool
+	var trashRequests atomic.Int32
+	var wrongTrashOffset, wrongTrashAccount atomic.Bool
 	app := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Access-Control-Allow-Origin", Origin)
@@ -37,7 +41,47 @@ func TestWebsitePageAndOpen(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			fmt.Fprint(w, paginationSite)
 		case "passportapi.115.com" + accountPath:
+			if wrongTrashAccount.Load() {
+				fmt.Fprint(w, `{"state":1,"data":{"user_id":20}}`)
+				return
+			}
 			fmt.Fprint(w, `{"state":1,"data":{"user_id":19}}`)
+		case "f.115.com" + trashPath:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, `<script>
+fetch('https://webapi.115.com/rb?offset=0&limit=30&o=dtime&asc=0&format=json',{credentials:'include'}).then(r=>r.json()).then(() =>
+  fetch('https://passportapi.115.com/app/1.0/web/26.0/user/base_info').then(r=>r.json()))
+</script>`)
+		case "webapi.115.com/rb":
+			trashRequests.Add(1)
+			cookie, err := r.Cookie("fixture")
+			q := r.URL.Query()
+			if err != nil || cookie.Value != "account" || r.Method != http.MethodGet || len(q) != 5 ||
+				q.Get("limit") != "30" || q.Get("o") != "dtime" || q.Get("asc") != "0" || q.Get("format") != "json" {
+				http.Error(w, "unexpected recycle list request", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			if q.Get("offset") == "30" {
+				offset := 30
+				if wrongTrashOffset.Load() {
+					offset = 0
+				}
+				fmt.Fprintf(w, `{"state":true,"offset":%d,"page_size":30,"count":31,"data":[{"id":"101","cid":"89","file_name":"first.txt","type":"2"}]}`, offset)
+				return
+			}
+			if q.Get("offset") != "0" {
+				http.Error(w, "unexpected recycle offset", http.StatusBadRequest)
+				return
+			}
+			fmt.Fprint(w, `{"state":true,"offset":0,"page_size":30,"count":"31","data":[`)
+			for i := range 30 {
+				if i != 0 {
+					fmt.Fprint(w, ",")
+				}
+				fmt.Fprintf(w, `{"id":%d,"cid":0,"file_name":"first.txt","type":1,"file_size":"5"}`, 2+i)
+			}
+			fmt.Fprint(w, `]}`)
 		case "webapi.115.com/files":
 			lists.Add(1)
 			if r.URL.Query().Get("offset") == "2" && !wrongPage.Load() {
@@ -155,7 +199,35 @@ func TestWebsitePageAndOpen(t *testing.T) {
 		change.Before != core.TargetPresent || err != nil || recycleRequests.Load() != 2 {
 		t.Fatalf("recycle did not confirm removal of the same file ID: %v, %v", change, err)
 	}
-
+	if _, err := d.EnumerateTrash(t.Context(), core.NativePath("/folder")); core.CodeOf(err) != core.UnsupportedOperation || trashRequests.Load() != 0 {
+		t.Fatalf("subpath exposed the account recycle list: %v", err)
+	}
+	request := core.ListRequest{Query: core.Trash(core.Path("/115")), CursorTTL: time.Minute, Limit: 30}
+	first, err := c.List(t.Context(), "reader", request)
+	if err != nil || first.NextCursor == nil || len(first.Items) != 30 || trashRequests.Load() != 1 ||
+		first.Items[0].Recycle == nil || first.Items[0].Recycle.OriginalPath != "/115/first.txt" {
+		t.Fatalf("invalid initial website recycle page: %v", err)
+	}
+	if page, err := s.ListTrash(t.Context(), account, 1, 1); err != nil || len(page.Items) != 1 || page.Items[0].ID != "3" || trashRequests.Load() != 1 {
+		t.Fatalf("recycle page slice issued another request or returned the wrong item: %v", err)
+	}
+	request.Cursor = *first.NextCursor
+	final, err := c.List(t.Context(), "reader", request)
+	if err != nil || len(final.Items) != 1 || final.Items[0].Name != first.Items[0].Name || final.Items[0].Recycle != nil ||
+		final.NextCursor != nil || trashRequests.Load() != 2 {
+		t.Fatalf("invalid last website recycle page: %v", err)
+	}
+	if _, err := s.List(t.Context(), account, "0", 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	wrongTrashOffset.Store(true)
+	if _, err := s.ListTrash(t.Context(), account, 30, 1); core.CodeOf(err) != core.InvalidUpstreamResponse {
+		t.Fatalf("wrong recycle offset accepted: %v", err)
+	}
+	wrongTrashAccount.Store(true)
+	if page, err := s.ListTrash(t.Context(), account, 0, 1); !errors.Is(err, pan115.ErrWebsiteBindingMismatch) || page.Items != nil || trashRequests.Load() != 5 {
+		t.Fatalf("wrong recycle account admitted native entries: %v", err)
+	}
 }
 
 const paginationSite = `<!doctype html><meta charset="utf-8"><style>#rows{height:90px;overflow:auto}#rows > div{height:120px}</style>

@@ -117,7 +117,7 @@ func rootFile(id string) map[string]any {
 	if key != "" {
 		f["resourceKey"] = key
 	}
-	if id == "shared-root" {
+	if id == "shared-root" || id == "team-drive" {
 		f["driveId"] = "team-drive"
 	}
 	return f
@@ -167,6 +167,40 @@ func (s *fixture) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/drive/v3/files" {
+		if q.Get("q") == "trashed = true" {
+			if q.Get("corpora") != "drive" || q.Get("driveId") != "team-drive" ||
+				q.Get("includeItemsFromAllDrives") != "true" || q.Get("supportsAllDrives") != "true" ||
+				!strings.Contains(q.Get("fields"), "trashed,explicitlyTrashed,trashedTime") {
+				fail(400, "wrong shared trash scope")
+				return
+			}
+			file := nativeFile("removed-file", "same name", "application/octet-stream", "hidden-folder")
+			file["driveId"], file["trashed"] = "team-drive", true
+			result := map[string]any{"files": []any{file}}
+			token := q.Get("pageToken")
+			if mode == "token-cycle" && token != "" {
+				result["nextPageToken"] = otherToken(token)
+				json.NewEncoder(w).Encode(result)
+				return
+			}
+			switch token {
+			case "":
+				result["nextPageToken"] = firstToken
+			case firstToken:
+				file["explicitlyTrashed"], file["trashedTime"] = true, "2026-11-08T01:00:00+01:00"
+				dir := nativeFile("removed-dir", "same name", folderMIME, "team-drive")
+				dir["driveId"], dir["trashed"], dir["explicitlyTrashed"] = "team-drive", true, true
+				result["files"] = []any{file, dir}
+			default:
+				fail(400, "unexpected trash page token")
+				return
+			}
+			if mode == "foreign-trash" {
+				file["driveId"] = "foreign-drive"
+			}
+			json.NewEncoder(w).Encode(result)
+			return
+		}
 		parent, name, ok := queryParts(q.Get("q"))
 		if !ok {
 			fail(400, "invalid scoped query")
@@ -215,6 +249,10 @@ func (s *fixture) control(w http.ResponseWriter, r *http.Request) {
 		}
 		if token != firstToken && token != "last" {
 			fail(400, "fabricatedPageToken")
+			return
+		}
+		if mode == "token-cycle" {
+			json.NewEncoder(w).Encode(map[string]any{"nextPageToken": otherToken(token)})
 			return
 		}
 		if mode == "expired-token" {
@@ -343,7 +381,7 @@ func (s *fixture) control(w http.ResponseWriter, r *http.Request) {
 		writeBody(w, r, mode)
 		return
 	}
-	if id != "root" && id != "root-id" && id != "archive" && id != "shared-root" {
+	if id != "root" && id != "root-id" && id != "archive" && id != "shared-root" && id != "team-drive" {
 		fail(400, "repeated leaf details")
 		return
 	}
@@ -359,7 +397,7 @@ func (s *fixture) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if mode == "meta-redirect" {
-		w.Header().Set("Location", s.bodyURL+"#")
+		w.Header().Set("Location", s.bodyURL)
 		w.WriteHeader(302)
 		return
 	}
@@ -653,6 +691,83 @@ func TestRootsPagingDirectBodiesAndCopy(t *testing.T) {
 		t.Fatal("native export refusal lost", err)
 	}
 	s.set("")
+}
+
+func otherToken(current string) string {
+	if current == firstToken {
+		return "last"
+	}
+	return firstToken
+}
+
+func TestSharedDriveTrash(t *testing.T) {
+	s, subfolder, c, _, opts := setup(t)
+	ctx := t.Context()
+	for _, id := range []string{"root", "shared-root", "team-drive"} {
+		opts.RootID, opts.RootResourceKey = id, ""
+		if id == "shared-root" {
+			opts.RootResourceKey = "shared-key"
+		}
+		drive, err := Open(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Install("/"+id, drive); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := s.count("/files?")
+	for _, p := range []string{"/remote", "/root", "/shared-root"} {
+		req := core.ListRequest{Query: core.Trash(core.Path(p)), CursorTTL: time.Minute}
+		if _, err := c.List(ctx, "u", req); core.CodeOf(err) != core.UnsupportedOperation {
+			t.Fatalf("%s may not enumerate an entire drive: %v", p, err)
+		}
+	}
+	if _, err := subfolder.EnumerateTrash(ctx, core.NativePath("/")); core.CodeOf(err) != core.UnsupportedOperation ||
+		before != s.count("/files?") {
+		t.Fatalf("unsupported mounts performed I/O: %v", err)
+	}
+	req := core.ListRequest{Query: core.Trash(core.Path("/team-drive")), Limit: 2, CursorTTL: time.Minute}
+	page, err := c.List(ctx, "u", req)
+	if err != nil || len(page.Items) != 0 || page.NextCursor == nil {
+		t.Fatalf("implicit child should yield an empty continuing page: %+v %v", page, err)
+	}
+	req.Cursor = *page.NextCursor
+	page, err = c.List(ctx, "u", req)
+	if err != nil || len(page.Items) != 2 || page.NextCursor != nil || s.count("/files?") != before+2 {
+		t.Fatalf("shared trash pagination: %+v %v", page, err)
+	}
+	file, dir := page.Items[0], page.Items[1]
+	if file.Name != dir.Name || file.Kind != core.File || dir.Kind != core.Directory ||
+		file.Address != (core.Address{}) || dir.Address != (core.Address{}) || dir.Recycle != nil ||
+		file.Recycle == nil || file.Recycle.DeletedAt == nil || file.Recycle.OriginalPath != "" ||
+		file.Recycle.DeletedAt.Format(time.RFC3339) != "2026-11-08T00:00:00Z" {
+		t.Fatalf("trash projection disagrees with proved native fields: %+v", page.Items)
+	}
+	s.set("foreign-trash")
+	req.Cursor = ""
+	if _, err := c.List(ctx, "u", req); core.CodeOf(err) != core.InvalidUpstreamResponse {
+		t.Fatalf("foreign-drive receipt: %v", err)
+	}
+	s.set("token-cycle")
+	for range 2 {
+		page, err = c.List(ctx, "u", req)
+		if err != nil || len(page.Items) != 0 || page.NextCursor == nil {
+			t.Fatalf("empty native page did not advance: %+v %v", page, err)
+		}
+		req.Cursor = *page.NextCursor
+	}
+	if _, err := c.List(ctx, "u", req); core.CodeOf(err) != core.InvalidUpstreamResponse {
+		t.Fatalf("accepted a cycle of distinct shared trash tokens: %v", err)
+	}
+
+	cycle, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	before = s.count("/files?")
+	if _, err = c.Stat(cycle, "u", core.Path("/remote/nonexistent")); core.CodeOf(err) != core.InvalidUpstreamResponse ||
+		s.count("/files?") != before+3 {
+		t.Fatalf("path lookup did not reject a page token cycle: %v", err)
+	}
 }
 
 func TestNativeDifferencesAndVisibleSpecialFiles(t *testing.T) {

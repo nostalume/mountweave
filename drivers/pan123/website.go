@@ -315,6 +315,15 @@ func (d *Website) RelocateInto(ctx context.Context, source, directory core.Nativ
 	return name, change, websiteCallError(ctx, err)
 }
 
+// RemoveWithDisposition supports ordinary recycling of a single file.
+func (d *Website) RemoveWithDisposition(ctx context.Context, address core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
+	if options.Disposition != core.RemoveTrash {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
+	options.Disposition = ""
+	return d.Remove(ctx, address, options)
+}
+
 // Remove recycles a single regular file by native identity.
 func (d *Website) Remove(ctx context.Context, address core.NativeAddress, policies ...core.RemoveOptions) (core.Change, error) {
 	unchanged := core.Change{Effect: core.Unchanged}
@@ -323,7 +332,7 @@ func (d *Website) Remove(ctx context.Context, address core.NativeAddress, polici
 	}
 	if len(policies) == 1 {
 		policy := policies[0]
-		if !policy.When.Empty() || policy.Target != "" && policy.Target != core.RemoveNonDirectory {
+		if policy.Disposition != "" || !policy.When.Empty() || policy.Target != "" && policy.Target != core.RemoveNonDirectory {
 			return unchanged, core.Fail(core.UnsupportedOperation, nil)
 		}
 	}
@@ -350,4 +359,5 @@ var (
 	_ core.Relocator          = (*Website)(nil)
 	_ core.DirectoryRelocator = (*Website)(nil)
 	_ core.Remover            = (*Website)(nil)
+	_ core.DispositionRemover = (*Website)(nil)
 )

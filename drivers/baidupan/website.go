@@ -6,16 +6,26 @@ import (
 	"errors"
 	"io"
 	"path"
+	"slices"
 	"strconv"
 	"sync"
+	"time"
 
 	core "github.com/nostalume/mountweave"
 )
 
 const websitePageSize = 100
 
-// WebsitePage binds the original response to the account and directory request
-// observed by the website transport. Number is the one-based native page.
+var (
+	// ErrWebsiteSignIn identifies an expired or missing Baidu website sign-in.
+	ErrWebsiteSignIn = errors.New("Baidu website sign-in required")
+	// ErrWebsiteBindingMismatch identifies a change in the mounted account or folder.
+	ErrWebsiteBindingMismatch = errors.New("Baidu website account or folder differs from the saved binding")
+)
+
+// WebsitePage binds the response to the account and listing request observed by
+// the transport. Number is the one-based native page. Directory is empty for
+// the independently observed personal recycle bin.
 type WebsitePage struct {
 	Account, Directory string
 	Number             int
@@ -31,6 +41,9 @@ type WebsiteOptions struct {
 	// copying browser credentials. One call owns the whole navigation and receipt.
 	// It must honor cancellation and be safe for concurrent calls.
 	ReadPage func(context.Context, string, int) (WebsitePage, error)
+	// ReadTrashPage optionally observes a completed personal recycle-bin page
+	// with the same receipt, cancellation, and concurrency rules as ReadPage.
+	ReadTrashPage func(context.Context, int) (WebsitePage, error)
 	// ReadFile opens the exact selected original through the authenticated site.
 	// It is optional for directory-only sources and must honor cancellation.
 	ReadFile func(context.Context, WebsiteFile) (WebsiteDownload, error)
@@ -42,6 +55,7 @@ type WebsiteOptions struct {
 type Website struct {
 	account, root, id string
 	read              func(context.Context, string, int) (WebsitePage, error)
+	readTrash         func(context.Context, int) (WebsitePage, error)
 	openFile          func(context.Context, WebsiteFile) (WebsiteDownload, error)
 	life              context.Context
 	close             func() error
@@ -57,7 +71,8 @@ func OpenWebsite(ctx context.Context, options WebsiteOptions) (*Website, error) 
 		return nil, err
 	}
 	life, cancel := context.WithCancel(context.Background())
-	d := &Website{account: options.Account, root: options.RootPath, read: options.ReadPage, openFile: options.ReadFile, life: life}
+	d := &Website{account: options.Account, root: options.RootPath, read: options.ReadPage,
+		readTrash: options.ReadTrashPage, openFile: options.ReadFile, life: life}
 	root, err := d.lookup(ctx, d.root)
 	if err == nil && root.meta.Kind != core.Directory {
 		err = core.Fail(core.NotDirectory, nil)
@@ -65,11 +80,11 @@ func OpenWebsite(ctx context.Context, options WebsiteOptions) (*Website, error) 
 	if err == nil {
 		d.id = strconv.FormatUint(root.id, 10)
 		if options.RootID != "" && options.RootID != d.id {
-			err = core.Fail(core.UpstreamAccessDenied, errors.New("website root differs from the saved binding"))
+			err = core.Fail(core.UpstreamAccessDenied, ErrWebsiteBindingMismatch)
 		}
 	}
 	if err == nil {
-		_, err = d.readPage(ctx, life, d.root, 1)
+		_, err = d.readPage(ctx, life, d.root, 1, nil)
 	}
 	if err != nil {
 		cancel()
@@ -101,7 +116,7 @@ func (d *Website) Stat(ctx context.Context, address core.NativeAddress, selectio
 		return core.Metadata{}, err
 	}
 	if address.Value() == "/" {
-		if _, err := d.readPage(ctx, d.life, full, 1); err != nil {
+		if _, err := d.readPage(ctx, d.life, full, 1, nil); err != nil {
 			return core.Metadata{}, err
 		}
 		return core.Metadata{Kind: core.Directory}, nil
@@ -130,8 +145,27 @@ func (d *Website) Enumerate(ctx context.Context, query core.NativeQuery) (core.I
 			return nil, core.Fail(core.NotDirectory, nil)
 		}
 	}
+	return d.newIterator(full), nil
+}
+
+// EnumerateTrash reads original paths within the verified personal root.
+func (d *Website) EnumerateTrash(ctx context.Context, address core.NativeAddress) (core.Iterator, error) {
+	if _, err := d.address(address); err != nil {
+		return nil, err
+	}
+	if d.readTrash == nil || d.root != "/" || d.id != "0" || address.Value() != "/" {
+		return nil, core.Fail(core.UnsupportedOperation, nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return d.newIterator(""), nil
+}
+
+func (d *Website) newIterator(directory string) *websiteIterator {
 	life, cancel := context.WithCancel(d.life)
-	return &websiteIterator{driver: d, directory: full, pages: websitePages{number: 1}, life: life, cancel: cancel}, nil
+	return &websiteIterator{driver: d, directory: directory, pages: websitePages{number: 1},
+		life: life, cancel: cancel}
 }
 
 func (d *Website) address(address core.NativeAddress) (string, error) {
@@ -157,9 +191,9 @@ func (d *Website) lookup(ctx context.Context, target string) (websiteNode, error
 		if err != nil && err != io.EOF {
 			return websiteNode{}, err
 		}
-		for _, node := range nodes {
-			if node.meta.Name == name {
-				return node, nil
+		for i, meta := range nodes {
+			if meta.Name == name {
+				return websiteNode{meta: meta, id: pages.before[i]}, nil
 			}
 		}
 		if err == io.EOF {
@@ -168,7 +202,8 @@ func (d *Website) lookup(ctx context.Context, target string) (websiteNode, error
 	}
 }
 
-func (d *Website) readPage(ctx, life context.Context, dir string, number int) ([]websiteNode, error) {
+// A nil identity destination requests validation only, without building a page.
+func (d *Website) readPage(ctx, life context.Context, dir string, number int, identities *[websitePageSize]uint64) ([]core.Metadata, error) {
 	call, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(life, cancel)
 	defer func() { stop(); cancel() }()
@@ -178,7 +213,14 @@ func (d *Website) readPage(ctx, life context.Context, dir string, number int) ([
 	if err := life.Err(); err != nil {
 		return nil, err
 	}
-	got, err := d.read(call, dir, number)
+	var got WebsitePage
+	var err error
+	trash := dir == ""
+	if trash {
+		got, err = d.readTrash(call, number)
+	} else {
+		got, err = d.read(call, dir, number)
+	}
 	if err := call.Err(); err != nil {
 		return nil, err
 	}
@@ -192,41 +234,90 @@ func (d *Website) readPage(ctx, life context.Context, dir string, number int) ([
 		return nil, err
 	}
 	if got.Account == "" || got.Directory != dir || got.Number != number {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("website page receipt does not identify the requested directory and page"))
+		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("website receipt does not identify the requested listing and page"))
 	}
 	if got.Account != d.account {
-		return nil, core.Fail(core.UpstreamAccessDenied, errors.New("website account differs from the saved binding"))
+		return nil, core.Fail(core.UpstreamAccessDenied, ErrWebsiteBindingMismatch)
 	}
 	if len(got.Body) > 4<<20 {
 		return nil, core.Fail(core.ResponseBudgetExceeded, nil)
 	}
 	var native reply
 	if json.Unmarshal(got.Body, &native) != nil || native.Errno == nil {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid website directory response"))
+		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid website listing response"))
+	}
+	if *native.Errno == -6 {
+		return nil, core.Fail(core.UpstreamAccessDenied, ErrWebsiteSignIn)
 	}
 	if *native.Errno != 0 {
 		return nil, nativeFailure(*native.Errno, reply{}, "")
 	}
 	if native.List == nil || len(*native.List) > websitePageSize {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid website directory page size"))
+		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid website listing page size"))
 	}
-	rows := make([]websiteNode, 0, len(*native.List))
-	names, ids := make(map[string]bool, len(*native.List)), make(map[uint64]bool, len(*native.List))
-	for _, raw := range *native.List {
+	var rows []core.Metadata
+	if identities != nil {
+		rows = make([]core.Metadata, len(*native.List))
+	}
+	ids := make(map[uint64]bool, len(*native.List))
+	var names map[string]bool
+	if !trash {
+		names = make(map[string]bool, len(*native.List))
+	}
+	for i, raw := range *native.List {
 		if raw.Errno != nil && *raw.Errno != 0 {
 			return nil, nativeFailure(*raw.Errno, reply{}, "")
 		}
-		node, err := acceptChild(raw, dir)
+		if raw.ID == nil || *raw.ID == 0 || ids[*raw.ID] {
+			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("website listing returned a duplicate or missing item identity"))
+		}
+		var node item
+		if trash {
+			node, err = acceptRecycled(raw)
+		} else {
+			node, err = acceptChild(raw, dir)
+		}
 		if err != nil {
 			return nil, err
 		}
-		if *raw.ID == 0 || ids[*raw.ID] || names[node.meta.Name] {
-			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("website directory returned a duplicate or missing item identity"))
+		if !trash {
+			if names[node.meta.Name] {
+				return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("website directory returned a duplicate name"))
+			}
+			names[node.meta.Name] = true
 		}
-		ids[*raw.ID], names[node.meta.Name] = true, true
-		rows = append(rows, websiteNode{node.meta, *raw.ID})
+		ids[*raw.ID] = true
+		if identities != nil {
+			rows[i], identities[i] = node.meta, *raw.ID
+		}
 	}
 	return rows, nil
+}
+
+func acceptRecycled(raw nativeItem) (item, error) {
+	if raw.Path == "/" || core.ValidatePath(raw.Path) != nil ||
+		raw.Directory == nil || (*raw.Directory != 0 && *raw.Directory != 1) {
+		return item{}, core.Fail(core.InvalidUpstreamResponse, errors.New("recycle entry has invalid original path or type"))
+	}
+	name := path.Base(raw.Path)
+	if (raw.Name != "" && raw.Name != name) || (raw.Filename != "" && raw.Filename != name) {
+		return item{}, core.Fail(core.InvalidUpstreamResponse, errors.New("recycle entry name and original path disagree"))
+	}
+	meta := core.Metadata{Name: name, Kind: core.Directory, Recycle: &core.RecycleInfo{OriginalPath: raw.Path}}
+	if raw.Modified != nil {
+		deleted := time.Unix(*raw.Modified, 0).UTC()
+		if year := deleted.Year(); year < 1970 || year > 9999 {
+			return item{}, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid recycle deletion time"))
+		}
+		meta.Recycle.DeletedAt = &deleted
+	}
+	if *raw.Directory == 0 {
+		if raw.Size != nil && *raw.Size < 0 {
+			return item{}, core.Fail(core.InvalidUpstreamResponse, errors.New("recycle entry size is invalid"))
+		}
+		meta.Kind, meta.Size = core.File, raw.Size
+	}
+	return item{meta: meta}, nil
 }
 
 type websitePages struct {
@@ -234,27 +325,32 @@ type websitePages struct {
 	before [websitePageSize]uint64
 }
 
-func (p *websitePages) next(ctx, life context.Context, driver *Website, dir string) ([]websiteNode, error) {
+func (p *websitePages) next(ctx, life context.Context, driver *Website, dir string) ([]core.Metadata, error) {
 	if p.number == 0 {
-		return nil, io.EOF
+		return []core.Metadata{}, io.EOF
 	}
-	rows, err := driver.readPage(ctx, life, dir, p.number)
+	var identities [websitePageSize]uint64
+	rows, err := driver.readPage(ctx, life, dir, p.number, &identities)
 	if err != nil {
 		return nil, err
 	}
+	if dir == "" && p.number > 1 {
+		for _, id := range identities[:len(rows)] {
+			if _, found := slices.BinarySearch(p.before[:], id); found {
+				return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("recycle pages repeat an item identity"))
+			}
+		}
+	}
 	if len(rows) < websitePageSize {
-		p.number = 0
+		p.number, p.before = 0, identities
 		return rows, io.EOF
 	}
-	var identities [websitePageSize]uint64
-	for k, row := range rows {
-		identities[k] = row.id
-	}
-	if identities == p.before {
+	if dir == "" {
+		slices.Sort(identities[:])
+	} else if identities == p.before {
 		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("website directory repeated the preceding full page"))
 	}
-	p.before = identities
-	p.number++
+	p.number, p.before = p.number+1, identities
 	return rows, nil
 }
 
@@ -278,15 +374,7 @@ func (i *websiteIterator) Next(ctx context.Context, n int) ([]core.Metadata, err
 	if n < 1 {
 		return nil, core.Fail(core.InvalidRequest, nil)
 	}
-	rows, err := i.pages.next(ctx, i.life, i.driver, i.directory)
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-	batch := make([]core.Metadata, len(rows))
-	for k, row := range rows {
-		batch[k] = row.meta
-	}
-	return batch, err
+	return i.pages.next(ctx, i.life, i.driver, i.directory)
 }
 
 var _ core.Driver = (*Website)(nil)

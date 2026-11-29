@@ -40,10 +40,14 @@ func nativeDocument(value string) bool {
 	return strings.HasPrefix(value, "application/vnd.google-apps.") ||
 		value == "application/vnd.google-gemini.conversation" || value == "application/vnd.google-gemini.gem"
 }
+func (f *item) validIdentity() bool {
+	return f.ID != "" && utf8.ValidString(f.ID) && !strings.ContainsAny(f.ID, "\r\n") &&
+		f.MIME != "" && utf8.ValidString(f.MIME) &&
+		(f.ResourceKey == "" || headerPart(f.ID) && headerPart(f.ResourceKey))
+}
+
 func (d *Driver) accept(f item, parent string) (item, error) {
-	if f.ID == "" || !utf8.ValidString(f.ID) || strings.ContainsAny(f.ID, "\r\n") ||
-		f.MIME == "" || !utf8.ValidString(f.MIME) ||
-		(f.ResourceKey != "" && (!headerPart(f.ID) || !headerPart(f.ResourceKey))) {
+	if !f.validIdentity() {
 		return item{}, core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	if parent != "" {
@@ -56,16 +60,25 @@ func (d *Driver) accept(f item, parent string) (item, error) {
 	} else if f.Trashed {
 		return item{}, core.Fail(core.NotFound, nil)
 	}
-	f.meta = core.Metadata{Name: f.Name, Kind: core.File, ModifiedAt: f.Modified}
+	meta, err := d.metadata(&f)
+	if err != nil {
+		return item{}, err
+	}
+	f.meta = meta
+	return f, nil
+}
+
+func (d *Driver) metadata(f *item) (core.Metadata, error) {
+	meta := core.Metadata{Name: f.Name, Kind: core.File, ModifiedAt: f.Modified}
 	if f.MIME == folderType {
-		f.meta.Kind = core.Directory
+		meta.Kind = core.Directory
 	} else if !nativeDocument(f.MIME) && d.exports[f.MIME] == "" {
 		if f.Size != nil && *f.Size < 0 {
-			return item{}, core.Fail(core.InvalidUpstreamResponse, nil)
+			return core.Metadata{}, core.Fail(core.InvalidUpstreamResponse, nil)
 		}
-		f.meta.Size = f.Size
+		meta.Size = f.Size
 	}
-	return f, nil
+	return meta, nil
 }
 
 func (d *Driver) getItem(ctx context.Context, ref item) (item, error) {
@@ -101,23 +114,22 @@ func (d *Driver) resolve(ctx context.Context, p string) (item, error) {
 	if p == "/" {
 		return current, nil
 	}
-	for _, name := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+	for name := range strings.SplitSeq(strings.TrimPrefix(p, "/"), "/") {
 		if current.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		token, pages := "", 0
-		parent := current
+		var tokens childscan.PageTokens
+		pages, parent := 0, current
 		found, exists, err := childscan.Unique(ctx, name, func(ctx context.Context) ([]item, error) {
 			if d.resolvePages > 0 && pages >= d.resolvePages {
 				return nil, core.Fail(core.ResolutionBudgetExceeded, nil)
 			}
-			batch, next, err := d.page(ctx, parent, name, token, 100)
+			batch, err := d.page(ctx, parent, name, &tokens, 100)
 			if err != nil {
 				return nil, err
 			}
 			pages++
-			token = next
-			if next == "" {
+			if tokens.Current == "" {
 				return batch, io.EOF
 			}
 			return batch, nil
@@ -133,22 +145,40 @@ func (d *Driver) resolve(ctx context.Context, p string) (item, error) {
 	return current, nil
 }
 
+const pageFieldsPrefix = "nextPageToken,incompleteSearch,files("
+
+var queryEscaper = strings.NewReplacer("\\", "\\\\", "'", "\\'")
+
 func quote(value string) string {
-	return "'" + strings.NewReplacer("\\", "\\\\", "'", "\\'").Replace(value) + "'"
+	return "'" + queryEscaper.Replace(value) + "'"
 }
 
-func (d *Driver) page(ctx context.Context, parent item, name, token string, n int) ([]item, string, error) {
+func (d *Driver) page(ctx context.Context, parent item, name string, tokens *childscan.PageTokens, n int) ([]item, error) {
 	filter := quote(parent.ID) + " in parents and trashed = false"
 	if name != "" {
 		filter += " and name = " + quote(name)
 	}
+	files, err := filesPage[item](ctx, d, parent, filter, pageFieldsPrefix+fileFields+")", tokens, n)
+	if err != nil {
+		return nil, err
+	}
+	for n := range files {
+		files[n], err = d.accept(files[n], parent.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return files, nil
+}
+
+func filesPage[T any](ctx context.Context, d *Driver, parent item, filter, fields string, tokens *childscan.PageTokens, n int) ([]T, error) {
 	query := url.Values{
 		"q": {filter}, "pageSize": {strconv.Itoa(min(n, 1000))},
-		"fields":            {"nextPageToken,incompleteSearch,files(" + fileFields + ")"},
+		"fields":            {fields},
 		"supportsAllDrives": {"true"}, "spaces": {"drive"}, "corpora": {"user"},
 	}
-	if token != "" {
-		query.Set("pageToken", token)
+	if tokens.Current != "" {
+		query.Set("pageToken", tokens.Current)
 	}
 	if d.root.DriveID != "" {
 		query.Set("corpora", "drive")
@@ -156,27 +186,55 @@ func (d *Driver) page(ctx context.Context, parent item, name, token string, n in
 		query.Set("includeItemsFromAllDrives", "true")
 	}
 	var result struct {
-		Files      []item `json:"files"`
+		Files      []T    `json:"files"`
 		Next       string `json:"nextPageToken"`
 		Incomplete bool   `json:"incompleteSearch"`
 	}
 	if err := d.json(ctx, apiURL("/files", query), parent, &result); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if result.Incomplete {
-		return nil, "", core.Fail(core.UpstreamFailure, errors.New("native search is incomplete"))
+		return nil, core.Fail(core.UpstreamFailure, errors.New("native search is incomplete"))
 	}
-	if result.Next != "" && result.Next == token {
-		return nil, "", core.Fail(core.InvalidUpstreamResponse, errors.New("native page token did not advance"))
+	if !tokens.Advance(result.Next) {
+		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("native page token did not advance"))
 	}
-	for n := range result.Files {
-		accepted, err := d.accept(result.Files[n], parent.ID)
-		if err != nil {
-			return nil, "", err
+	return result.Files, nil
+}
+
+type trashedItem struct {
+	item
+	Explicit bool       `json:"explicitlyTrashed"`
+	Deleted  *time.Time `json:"trashedTime"`
+}
+
+func (d *Driver) trashPage(ctx context.Context, tokens *childscan.PageTokens, n int) ([]core.Metadata, error) {
+	const fields = pageFieldsPrefix + "id,name,mimeType,driveId,size,trashed,explicitlyTrashed,trashedTime)"
+	files, err := filesPage[trashedItem](ctx, d, d.root, "trashed = true", fields, tokens, n)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]core.Metadata, 0, len(files))
+	for _, f := range files {
+		if !f.validIdentity() || !f.Trashed || f.ID == d.root.ID || f.DriveID != d.root.DriveID {
+			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("item left the requested shared drive trash"))
 		}
-		result.Files[n] = accepted
+		if !f.Explicit {
+			continue
+		}
+		if !core.ValidName(f.Name) {
+			return nil, core.Fail(core.UnrepresentableName, nil)
+		}
+		meta, err := d.metadata(&f.item)
+		if err != nil {
+			return nil, err
+		}
+		if f.Deleted != nil {
+			meta.Recycle = &core.RecycleInfo{DeletedAt: f.Deleted}
+		}
+		items = append(items, meta)
 	}
-	return result.Files, result.Next, nil
+	return items, nil
 }
 
 func (d *Driver) Stat(ctx context.Context, p core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
@@ -218,8 +276,23 @@ func (d *Driver) Enumerate(ctx context.Context, query core.NativeQuery) (core.It
 	if parent.meta.Kind != core.Directory {
 		return nil, core.Fail(core.NotDirectory, nil)
 	}
+	return d.iterate(ctx, parent, false), nil
+}
+
+// EnumerateTrash opens the recycle bin of the mounted shared drive root.
+func (d *Driver) EnumerateTrash(ctx context.Context, p core.NativeAddress) (core.Iterator, error) {
+	if p != core.NativePath("/") || d.root.DriveID == "" || d.root.ID != d.root.DriveID {
+		return nil, core.Fail(core.UnsupportedOperation, nil)
+	}
+	if err := d.admit(ctx, p.Value()); err != nil {
+		return nil, err
+	}
+	return d.iterate(ctx, d.root, true), nil
+}
+
+func (d *Driver) iterate(ctx context.Context, parent item, trash bool) *iterator {
 	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	return &iterator{d: d, parent: parent, life: life, cancel: cancel}, nil
+	return &iterator{d: d, parent: parent, life: life, cancel: cancel, trash: trash}
 }
 
 type iterator struct {
@@ -228,8 +301,9 @@ type iterator struct {
 	life         context.Context
 	cancel       context.CancelFunc
 	mu           sync.Mutex
-	token        string
+	tokens       childscan.PageTokens
 	done, closed bool
+	trash        bool
 	failed       error
 }
 
@@ -237,7 +311,7 @@ func (i *iterator) Close() error {
 	i.cancel()
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.closed = true
+	i.closed, i.tokens = true, childscan.PageTokens{}
 	return nil
 }
 
@@ -259,19 +333,26 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	call, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(i.life, cancel)
 	defer func() { stop(); cancel() }()
-	batch, token, err := i.d.page(call, i.parent, "", i.token, n)
+	var items []core.Metadata
+	var err error
+	if i.trash {
+		items, err = i.d.trashPage(call, &i.tokens, n)
+	} else {
+		var batch []item
+		batch, err = i.d.page(call, i.parent, "", &i.tokens, n)
+		items = make([]core.Metadata, len(batch))
+		for n, f := range batch {
+			items[n] = f.meta
+		}
+	}
 	if err == nil {
 		err = call.Err()
 	}
 	if err != nil {
-		i.failed = err
+		i.failed, i.tokens = err, childscan.PageTokens{}
 		return nil, err
 	}
-	items := make([]core.Metadata, len(batch))
-	for n, f := range batch {
-		items[n] = f.meta
-	}
-	i.token, i.done = token, token == ""
+	i.done = i.tokens.Current == ""
 	if i.done {
 		return items, io.EOF
 	}

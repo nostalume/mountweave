@@ -19,6 +19,28 @@ var (
 	ErrRead     = errors.New("invalid input Read result")
 )
 
+// InputError reports failures to consume an upload input in Core terms.
+func InputError(err error) error {
+	switch {
+	case errors.Is(err, ErrCapacity):
+		return core.Fail(core.CapacityExceeded, err)
+	case errors.Is(err, ErrSize):
+		return core.Fail(core.InvalidRequest, err)
+	case errors.Is(err, ErrRead):
+		return core.Fail(core.InvalidUpstreamResponse, err)
+	default:
+		return err
+	}
+}
+
+// MultipartInputError also reports exhaustion of a native part limit.
+func MultipartInputError(err error) error {
+	if errors.Is(err, ErrParts) {
+		return core.Fail(core.CapacityExceeded, err)
+	}
+	return InputError(err)
+}
+
 // Borrow exposes immutable data without copying. Close waits for active access
 // and revokes later reads and seeks before the caller reuses the data.
 func Borrow(data []byte) io.ReadSeekCloser {

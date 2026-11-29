@@ -23,6 +23,8 @@ import (
 const (
 	drivePath         = "/disk/main"
 	listPath          = "/api/list"
+	recyclePath       = "/api/recycle/list"
+	recycleRoute      = "/recyclebin/list"
 	directoryPageSize = 100
 	directoryBudget   = 4 << 20
 )
@@ -37,10 +39,19 @@ type directoryView struct {
 
 // ReadPage navigates the normal personal drive and observes its directory
 // response. It holds the same tab slot as original-file capture.
-func (s *Session) ReadPage(ctx context.Context, dir string, number int) (_ baidupan.WebsitePage, err error) {
+func (s *Session) ReadPage(ctx context.Context, dir string, number int) (baidupan.WebsitePage, error) {
 	if err := core.ValidatePath(dir); err != nil {
 		return baidupan.WebsitePage{}, err
 	}
+	return s.readPage(ctx, dir, number)
+}
+
+// ReadTrashPage observes the native personal recycle-bin page in this tab.
+func (s *Session) ReadTrashPage(ctx context.Context, number int) (baidupan.WebsitePage, error) {
+	return s.readPage(ctx, "", number)
+}
+
+func (s *Session) readPage(ctx context.Context, dir string, number int) (_ baidupan.WebsitePage, err error) {
 	if number < 1 {
 		return baidupan.WebsitePage{}, core.Fail(core.InvalidRequest, nil)
 	}
@@ -84,7 +95,11 @@ func (s *Session) ReadPage(ctx context.Context, dir string, number int) (_ baidu
 	view := s.listing
 	if view.number == 0 || number != view.number+1 || view.dir != dir || frame == nil ||
 		frame.ID != view.frame || frame.LoaderID != view.loader || !s.onDirectory(frame, dir) {
-		navigate := chromedp.Navigate(s.origin + drivePath + "#/index?category=all&path=" + url.QueryEscape(dir))
+		route := "/index?category=all&path=" + url.QueryEscape(dir)
+		if dir == "" {
+			route = recycleRoute
+		}
+		navigate := chromedp.Navigate(s.origin + drivePath + "#" + route)
 		if s.onDirectory(frame, dir) {
 			navigate = chromedp.Reload()
 		}
@@ -108,7 +123,7 @@ func (s *Session) ReadPage(ctx context.Context, dir string, number int) (_ baidu
 			if !view.full {
 				return baidupan.WebsitePage{}, core.Fail(core.InvalidRequest, errors.New("Baidu directory reached its final page"))
 			}
-			if err := s.scrollDirectory(call); err != nil {
+			if err := s.scrollListing(call, dir); err != nil {
 				return baidupan.WebsitePage{}, err
 			}
 		}
@@ -155,6 +170,9 @@ func (s *Session) onDirectory(frame *cdp.Frame, dir string) bool {
 	if document == nil || document.Path != drivePath || document.Scheme+"://"+document.Host != s.origin {
 		return false
 	}
+	if dir == "" {
+		return strings.TrimPrefix(frame.URLFragment, "#") == recycleRoute
+	}
 	hash, err := url.Parse(strings.TrimPrefix(frame.URLFragment, "#"))
 	if err != nil || hash.Path != "/index" {
 		return false
@@ -170,10 +188,14 @@ func directoryPath(raw string) string {
 	return raw
 }
 
-func (s *Session) scrollDirectory(ctx context.Context) error {
-	const scroll = `(origin => {
+func (s *Session) scrollListing(ctx context.Context, dir string) error {
+	selectors := ".wp-s-pan-table__body,.nd-table__body"
+	if dir == "" {
+		selectors = "#recycle-list .nd-table__body"
+	}
+	const scroll = `((origin, selectors) => {
 		if (location.origin !== origin || window !== window.top) return false;
-		const bodies = [...document.querySelectorAll(".wp-s-pan-table__body,.nd-table__body")].filter(el =>
+		const bodies = [...document.querySelectorAll(selectors)].filter(el =>
 			el.getClientRects().length && /auto|scroll/.test(getComputedStyle(el).overflowY) && el.scrollHeight > el.clientHeight);
 		if (bodies.length !== 1) return false;
 		bodies[0].scrollTop = bodies[0].scrollHeight;
@@ -182,7 +204,7 @@ func (s *Session) scrollDirectory(ctx context.Context) error {
 	wait, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	for {
-		ok, err := chromedp.Run(wait, chromedp.Evaluate[bool](scroll+strconv.Quote(s.origin)+")"))
+		ok, err := chromedp.Run(wait, chromedp.Evaluate[bool](scroll+strconv.Quote(s.origin)+","+strconv.Quote(selectors)+")"))
 		if err == nil && ok {
 			return nil
 		}
@@ -207,7 +229,7 @@ func (s *Session) directoryReceipt(ctx, call context.Context, view *directoryVie
 		res := event.Response
 		if event.FrameID != view.frame || res == nil ||
 			(event.Type != network.ResourceTypeXHR && event.Type != network.ResourceTypeFetch) ||
-			!s.sameListURL(res.URL, view.dir, number) ||
+			!s.sameListURL(res.URL, view, number) ||
 			res.FromDiskCache || res.FromServiceWorker || res.FromPrefetchCache {
 			continue
 		}
@@ -237,7 +259,9 @@ func (s *Session) directoryReceipt(ctx, call context.Context, view *directoryVie
 			break
 		}
 		switch res.Status {
-		case http.StatusUnauthorized, http.StatusForbidden:
+		case http.StatusUnauthorized:
+			return nil, core.Fail(core.UpstreamAccessDenied, baidupan.ErrWebsiteSignIn)
+		case http.StatusForbidden:
 			return nil, core.Fail(core.UpstreamAccessDenied, errors.New("Baidu directory request was denied"))
 		case http.StatusOK:
 		default:
@@ -263,13 +287,22 @@ func (s *Session) directoryReceipt(ctx, call context.Context, view *directoryVie
 	}
 }
 
-func (s *Session) sameListURL(address, dir string, number int) bool {
+func (s *Session) sameListURL(address string, view *directoryView, number int) bool {
 	u := httpsURL(address)
-	if u == nil || u.Scheme+"://"+u.Host != s.origin || u.Path != listPath || u.EscapedPath() != u.Path {
+	if u == nil || u.Scheme+"://"+u.Host != s.origin || u.EscapedPath() != u.Path {
+		return false
+	}
+	trash := view.dir == ""
+	if trash && u.Path != recyclePath && u.Path != recyclePath+"/" || !trash && u.Path != listPath {
 		return false
 	}
 	query, err := url.ParseQuery(u.RawQuery)
-	return err == nil && len(query["dir"]) <= 1 && len(query["page"]) == 1 && len(query["num"]) == 1 &&
-		directoryPath(query.Get("dir")) == dir && query.Get("page") == strconv.Itoa(number) &&
-		query.Get("num") == strconv.Itoa(directoryPageSize)
+	if err != nil || len(query["page"]) != 1 || len(query["num"]) != 1 ||
+		query.Get("page") != strconv.Itoa(number) || query.Get("num") != strconv.Itoa(directoryPageSize) {
+		return false
+	}
+	if trash {
+		return len(query["dir"]) == 0 && len(query["web"]) == 1 && query.Get("web") == "1"
+	}
+	return len(query["dir"]) <= 1 && directoryPath(query.Get("dir")) == view.dir
 }

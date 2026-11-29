@@ -159,7 +159,7 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 		}
 		client := httpcontent.IsolatedClient(o.UploadClient)
 		d.uploadClient, d.uploadBudget = &client, budget
-		d.singleLimit = min(o.MaxUploadBytes, singleUploadBytes)
+		d.singleLimit = min(o.MaxUploadBytes, SingleUploadLimit)
 	}
 	var err error
 	if o.RootPath != "" && o.RootPath != "/" {

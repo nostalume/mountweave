@@ -28,6 +28,10 @@ type websiteRecycler interface {
 	Recycle(ctx context.Context, account, parentID string, file WebsiteItem) (core.Change, error)
 }
 
+type websiteTrashLister interface {
+	ListTrash(ctx context.Context, account string, offset int64, limit int) (WebsitePage, error)
+}
+
 // WebsiteItem is one native listing entry with an exact file size when it is a file.
 type WebsiteItem struct {
 	ID, ParentID, Name string
@@ -37,7 +41,8 @@ type WebsiteItem struct {
 }
 
 // WebsitePage reports the exact account and directory for an offset-based page.
-// Items is non-nil, including for an empty directory.
+// ListTrash uses the account root as ParentID and each item's original parent.
+// Items is non-nil, including for an empty page.
 type WebsitePage struct {
 	Account, ParentID    string
 	Offset, Limit, Count int64

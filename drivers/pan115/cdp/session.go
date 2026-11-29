@@ -91,6 +91,15 @@ func (s *Session) Account(ctx context.Context) (string, error) {
 }
 
 func (s *Session) List(ctx context.Context, account, parentID string, offset int64, limit int) (pan115.WebsitePage, error) {
+	return s.list(ctx, account, parentID, directoryPath, offset, limit)
+}
+
+// ListTrash reads the ordinary website's recycle list in the verified account page.
+func (s *Session) ListTrash(ctx context.Context, account string, offset int64, limit int) (pan115.WebsitePage, error) {
+	return s.list(ctx, account, "0", trashPath, offset, limit)
+}
+
+func (s *Session) list(ctx context.Context, account, parentID, path string, offset int64, limit int) (pan115.WebsitePage, error) {
 	if account == "" || !validDirectoryID(parentID) || offset < 0 || limit < 1 {
 		return pan115.WebsitePage{}, core.Fail(core.InvalidRequest, nil)
 	}
@@ -99,7 +108,7 @@ func (s *Session) List(ctx context.Context, account, parentID string, offset int
 		return pan115.WebsitePage{}, err
 	}
 	defer release()
-	result, err := s.showDirectory(life, account, parentID, offset, offset == 0)
+	result, err := s.showPage(life, account, parentID, path, offset, offset == 0)
 	if err != nil {
 		return pan115.WebsitePage{}, err
 	}
@@ -109,9 +118,13 @@ func (s *Session) List(ctx context.Context, account, parentID string, offset int
 	return result, nil
 }
 
-// showDirectory retains one native receipt under the session lease. Core may
+func (s *Session) showDirectory(ctx context.Context, account, parentID string, offset int64, refresh bool) (pan115.WebsitePage, error) {
+	return s.showPage(ctx, account, parentID, directoryPath, offset, refresh)
+}
+
+// showPage retains one native receipt under the session lease. Core may
 // consume a single native page in several smaller slices.
-func (s *Session) showDirectory(ctx context.Context, account, parentID string, offset int64, refresh bool) (_ pan115.WebsitePage, err error) {
+func (s *Session) showPage(ctx context.Context, account, parentID, path string, offset int64, refresh bool) (_ pan115.WebsitePage, err error) {
 	setup, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	defer func() {
@@ -124,9 +137,9 @@ func (s *Session) showDirectory(ctx context.Context, account, parentID string, o
 	if !refresh && view.receipt.Account == account && view.receipt.ParentID == parentID {
 		frame, _ = topFrame(setup)
 	}
-	if frame == nil || view.frame != frame.ID || view.loader != frame.LoaderID || !directoryFrame(frame, parentID) {
+	if frame == nil || view.frame != frame.ID || view.loader != frame.LoaderID || !listingFrame(frame, path, parentID) {
 		s.view = directoryView{}
-		frame, view.receipt, err = loadDirectory(setup, account, parentID)
+		frame, view.receipt, err = loadPage(setup, account, parentID, path)
 		if err != nil {
 			return pan115.WebsitePage{}, err
 		}
@@ -139,10 +152,15 @@ func (s *Session) showDirectory(ctx context.Context, account, parentID string, o
 		}
 		s.view = directoryView{}
 		responses := chromedp.Events(setup, network.ResponseReceived)
-		if err := jumpToPage(setup, start/view.receipt.Limit+1); err != nil {
+		if path == trashPath {
+			err = requestTrashPage(setup, start)
+		} else {
+			err = jumpToPage(setup, start/view.receipt.Limit+1)
+		}
+		if err != nil {
 			return pan115.WebsitePage{}, err
 		}
-		view.receipt, err = observeDirectory(setup, frame, view.receipt.Account, parentID, start, responses)
+		view.receipt, err = observePage(setup, frame, view.receipt.Account, parentID, path, start, responses)
 		if err != nil {
 			return pan115.WebsitePage{}, err
 		}
@@ -161,7 +179,12 @@ func containsOffset(p pan115.WebsitePage, offset int64) bool {
 	return offset >= p.Offset && offset-p.Offset < int64(len(p.Items)) || offset == 0 && p.Count == 0
 }
 
-func loadDirectory(setup context.Context, account, parentID string) (*protocol.Frame, pan115.WebsitePage, error) {
+func loadPage(setup context.Context, account, parentID, path string) (*protocol.Frame, pan115.WebsitePage, error) {
+	target := Origin + path
+	if path == directoryPath {
+		query := url.Values{"cid": {parentID}, "mode": {"wangpan"}}
+		target += "?" + query.Encode()
+	}
 	resource, total, post := int64(maxListing), int64(4*maxListing), int64(1)
 	if _, err := chromedp.Call(setup, network.Enable, network.EnableParams{
 		MaxResourceBufferSize: &resource, MaxTotalBufferSize: &total, MaxPostDataSize: &post,
@@ -172,26 +195,31 @@ func loadDirectory(setup context.Context, account, parentID string) (*protocol.F
 		return nil, pan115.WebsitePage{}, directoryFailure(setup, setup)
 	}
 	responses := chromedp.Events(setup, network.ResponseReceived)
-	query := url.Values{"cid": {parentID}, "mode": {"wangpan"}}
-	if err := chromedp.Do(setup, chromedp.Navigate(Origin+directoryPath+"?"+query.Encode())); err != nil {
+	if err := chromedp.Do(setup, chromedp.Navigate(target)); err != nil {
 		return nil, pan115.WebsitePage{}, directoryFailure(setup, setup)
 	}
 	frame, err := topFrame(setup)
 	if err != nil {
 		return nil, pan115.WebsitePage{}, directoryFailure(setup, setup)
 	}
-	if !directoryFrame(frame, parentID) {
-		if address, err := url.Parse(frame.URL); err == nil && address.Scheme == "https" && address.Host == "f.115.com" &&
-			(address.Path == "/" || address.Path == "/login") {
-			return nil, pan115.WebsitePage{}, core.Fail(core.UpstreamAccessDenied, pan115.ErrWebsiteSignIn)
-		}
-		return nil, pan115.WebsitePage{}, badDirectory("115 website did not open the requested directory")
+	if address, err := url.Parse(frame.URL); err == nil && address.Scheme == "https" && address.Host == "f.115.com" &&
+		(address.Path == "/" || address.Path == "/login") {
+		return nil, pan115.WebsitePage{}, core.Fail(core.UpstreamAccessDenied, pan115.ErrWebsiteSignIn)
 	}
-	listed, err := observeDirectory(setup, frame, account, parentID, -1, responses)
+	if !listingFrame(frame, path, parentID) {
+		return nil, pan115.WebsitePage{}, badDirectory("115 website did not open the requested listing page")
+	}
+	listed, err := observePage(setup, frame, account, parentID, path, -1, responses)
 	return frame, listed, err
 }
 
-func observeDirectory(setup context.Context, frame *protocol.Frame, account, parentID string, offset int64, responses iter.Seq2[network.EventResponseReceived, error]) (pan115.WebsitePage, error) {
+func sameDocumentReceipt(frame *protocol.Frame, event network.EventResponseReceived) bool {
+	return event.FrameID == frame.ID && event.LoaderID == frame.LoaderID && event.Response != nil &&
+		!event.Response.FromDiskCache && !event.Response.FromServiceWorker &&
+		(event.Type == network.ResourceTypeXHR || event.Type == network.ResourceTypeFetch)
+}
+
+func observePage(setup context.Context, frame *protocol.Frame, account, parentID, path string, offset int64, responses iter.Seq2[network.EventResponseReceived, error]) (pan115.WebsitePage, error) {
 	var observedAccount string
 	if offset >= 0 {
 		observedAccount = account // subsequent pages must come from the same verified document
@@ -201,9 +229,7 @@ func observeDirectory(setup context.Context, frame *protocol.Frame, account, par
 		if err != nil {
 			break
 		}
-		if event.FrameID != frame.ID || event.LoaderID != frame.LoaderID || event.Response == nil ||
-			event.Response.FromDiskCache || event.Response.FromServiceWorker ||
-			event.Type != network.ResourceTypeXHR && event.Type != network.ResourceTypeFetch {
+		if !sameDocumentReceipt(frame, event) {
 			continue
 		}
 		address, err := url.Parse(event.Response.URL)
@@ -216,13 +242,19 @@ func observeDirectory(setup context.Context, frame *protocol.Frame, account, par
 			if err == nil && account != "" && account != observedAccount {
 				err = core.Fail(core.UpstreamAccessDenied, pan115.ErrWebsiteBindingMismatch)
 			}
-		case address.Host == "webapi.115.com" && address.EscapedPath() == "/files":
+		case path == directoryPath && address.Host == "webapi.115.com" && address.EscapedPath() == "/files":
 			query := address.Query()
 			start, ok := directoryQuery(query, parentID)
 			if !ok || offset >= 0 && start != offset {
 				continue
 			}
 			result, err = readPage(setup, event, query, parentID, start)
+		case path == trashPath && address.Host == "webapi.115.com" && address.EscapedPath() == "/rb":
+			start := max(offset, 0)
+			if q, queryErr := url.ParseQuery(address.RawQuery); queryErr != nil || q.Encode() != trashQuery(start) {
+				continue
+			}
+			result, err = readTrashPage(setup, event, start)
 		default:
 			continue
 		}
@@ -254,11 +286,14 @@ func topFrame(ctx context.Context) (*protocol.Frame, error) {
 	return result.FrameTree.Frame, nil
 }
 
-func directoryFrame(frame *protocol.Frame, parentID string) bool {
+func listingFrame(frame *protocol.Frame, path, parentID string) bool {
 	address, err := url.Parse(frame.URL)
 	if err != nil || address.Scheme != "https" || address.Host != "f.115.com" || address.User != nil ||
-		address.EscapedPath() != directoryPath {
+		frame.ParentID != "" || address.EscapedPath() != path {
 		return false
+	}
+	if path == trashPath {
+		return true
 	}
 	query := address.Query()
 	return query.Get("cid") == parentID || parentID == "0" && !query.Has("cid")

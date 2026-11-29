@@ -52,17 +52,8 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	if o.MaxResponseBytes == 0 {
 		o.MaxResponseBytes = 4 << 20
 	}
-	d := &Driver{root: o.RootKey, token: o.SessionToken, limit: o.MaxResponseBytes}
-	if o.Client != nil {
-		d.api = *o.Client
-	}
-	if o.ContentClient != nil {
-		d.content = *o.ContentClient
-	}
-	for _, client := range []*http.Client{&d.api, &d.content} {
-		client.Jar = nil
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
+	d := &Driver{root: o.RootKey, token: o.SessionToken, limit: o.MaxResponseBytes,
+		api: httpcontent.IsolatedClient(o.Client), content: httpcontent.IsolatedClient(o.ContentClient)}
 	err := d.confirmRoot(ctx)
 	if err != nil {
 		d.closed.Store(true)
@@ -100,7 +91,8 @@ type receipt struct {
 		More           string      `json:"more_chunks"`
 		Files, Folders []item
 	} `json:"folder_content"`
-	Links []struct {
+	TrashContent *trashChunk `json:"trash_content"`
+	Links        []struct {
 		QuickKey       string
 		Error          string
 		DirectDownload string      `json:"direct_download"`
@@ -126,17 +118,25 @@ func (d *Driver) call(ctx context.Context, action string, query url.Values) (res
 		return result, err
 	}
 	defer func() { err = errors.Join(err, d.cleanup.CloseBody(response.Body), ctx.Err()) }()
-	return d.decodeReceipt(response, action)
+	data, err := httpcontent.ReadIdentity(response, d.limit)
+	if err != nil {
+		return result, receiptReadError(response.StatusCode, err)
+	}
+	return decodeReceipt(data, response.StatusCode, action)
 }
 
-func (d *Driver) decodeReceipt(response *http.Response, action string) (result receipt, err error) {
+func receiptReadError(status int, err error) error {
+	err = core.Fail(core.CodeOf(err), httpcontent.PrivateIOError(err))
+	if status != http.StatusOK {
+		return errors.Join(httpFailure(status), err)
+	}
+	return err
+}
+
+func decodeReceipt(data []byte, status int, action string) (result receipt, err error) {
 	var envelope struct{ Response receipt }
-	if err := httpcontent.DecodeJSON(response, d.limit, &envelope); err != nil {
-		err = core.Fail(core.CodeOf(err), httpcontent.PrivateIOError(err))
-		if response.StatusCode != http.StatusOK {
-			err = errors.Join(httpFailure(response.StatusCode), err)
-		}
-		return result, err
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return result, receiptReadError(status, core.Fail(core.InvalidUpstreamResponse, err))
 	}
 	result = envelope.Response
 	if result.Action != action || result.Result != "Success" && result.Result != "Error" {
@@ -144,10 +144,10 @@ func (d *Driver) decodeReceipt(response *http.Response, action string) (result r
 	}
 	if result.Result == "Error" {
 		code, _ := result.Error.Int64()
-		return result, nativeFailure(response.StatusCode, code)
+		return result, nativeFailure(status, code)
 	}
-	if response.StatusCode != http.StatusOK {
-		return result, httpFailure(response.StatusCode)
+	if status != http.StatusOK {
+		return result, httpFailure(status)
 	}
 	return result, nil
 }

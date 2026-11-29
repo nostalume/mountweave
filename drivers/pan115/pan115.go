@@ -29,12 +29,14 @@ const (
 )
 
 // Options selects either an account-root-relative RootPath or a native RootID.
-// An empty selection means ID 0. Client is a borrowed, authenticated control
-// client; its credential owner handles token rotation and atomic persistence.
+// An empty selection means ID 0. When AccessToken is set, the driver adds its
+// result only to requests to the 115 control endpoint. Otherwise Client must
+// supply authentication. The host owns rotation and persistence.
 // ContentClient is independent and must not inject account credentials.
 type Options struct {
 	RootID, RootPath      string
 	Client, ContentClient *http.Client
+	AccessToken           func(context.Context) (string, error)
 	MaxResponseBytes      int64
 	MaxResolvePages       int
 }
@@ -42,6 +44,7 @@ type Options struct {
 type Driver struct {
 	root         item
 	api, content http.Client
+	accessToken  func(context.Context) (string, error)
 	limit        int64
 	resolvePages int
 	closed       atomic.Bool
@@ -55,7 +58,7 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if o.Client == nil || o.Client == o.ContentClient || (o.RootID != "" && o.RootPath != "") ||
+	if (o.Client == nil && o.AccessToken == nil) || (o.Client != nil && o.Client == o.ContentClient) || (o.RootID != "" && o.RootPath != "") ||
 		o.MaxResponseBytes < 0 || o.MaxResponseBytes == math.MaxInt64 || o.MaxResolvePages < 0 {
 		return nil, core.Fail(core.InvalidRequest, nil)
 	}
@@ -68,7 +71,7 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 		}
 	}
 	d := &Driver{root: item{ID: "0", Category: "0", meta: core.Metadata{Kind: core.Directory}}, api: httpcontent.IsolatedClient(o.Client),
-		content: httpcontent.IsolatedClient(o.ContentClient), limit: cmp.Or(o.MaxResponseBytes, 4<<20), resolvePages: o.MaxResolvePages}
+		content: httpcontent.IsolatedClient(o.ContentClient), limit: cmp.Or(o.MaxResponseBytes, 4<<20), resolvePages: o.MaxResolvePages, accessToken: o.AccessToken}
 	d.content.CheckRedirect = d.cleanup.RedirectDownload
 	var err error
 	if o.RootPath != "" && o.RootPath != "/" {
@@ -339,6 +342,13 @@ func (d *Driver) call(ctx context.Context, method, route string, query url.Value
 		req.Header.Set("Content-Type", contentType)
 	}
 	private := route == downloadRoute
+	if d.accessToken != nil {
+		token, err := d.accessToken(ctx)
+		if err != nil {
+			return errors.Join(core.Fail(core.UpstreamFailure, nativeFailure(err, private)), ctx.Err())
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	response, err := d.exchange(&d.api, req, private)
 	if err != nil {
 		return err

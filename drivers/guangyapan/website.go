@@ -16,8 +16,13 @@ import (
 	"github.com/nostalume/mountweave/drivers/internal/httpcontent"
 )
 
-const WebsiteURL = "https://www.guangyapan.com/"
-const websitePageSize = 50
+const (
+	websiteOrigin = "https://www.guangyapan.com"
+	WebsiteURL    = websiteOrigin + "/"
+	// WebsiteAppURL opens the personal drive after website sign-in.
+	WebsiteAppURL   = WebsiteURL + "#/home/all"
+	websitePageSize = 50
+)
 
 var (
 	ErrWebsiteSignIn          = errors.New("sign in to Guangya Pan")
@@ -127,7 +132,7 @@ func (d *Website) Mkdir(ctx context.Context, target core.NativeAddress) (core.Ch
 		return unchanged, core.Fail(core.AlreadyExists, nil)
 	}
 	if err != nil {
-		return core.Change{Effect: core.Unknown}, err
+		return r.initialMutationEffect(err), err
 	}
 	folder := r.Folder
 	if folder.ID == "" || folder.ID == parent.ID || folder.Name != name || folder.Type != 2 ||
@@ -178,7 +183,7 @@ func (d *Website) Relocate(ctx context.Context, source, target core.NativeAddres
 	}
 	unknown := core.Change{Effect: core.Unknown}
 	if err != nil {
-		return unknown, err
+		return reply.initialMutationEffect(err), err
 	}
 	confirmed, err := d.resolve(ctx, target)
 	if err != nil || confirmed.Type != 1 || confirmed.ID != file.ID || confirmed.ParentID != file.ParentID {
@@ -223,7 +228,7 @@ func (d *Website) RelocateInto(ctx context.Context, source, directory core.Nativ
 		Operation: "move", Account: w.account, FileID: file.ID, ParentID: parent.ID,
 	})
 	if err != nil {
-		return "", unknown, err
+		return "", receipt.initialMutationEffect(err), err
 	}
 	if receipt.TaskID == "" || len(receipt.TaskID) > 128 {
 		return "", unknown, core.Fail(core.InvalidUpstreamResponse, errors.New("Guangya Pan did not issue a valid move task"))
@@ -331,6 +336,15 @@ type browserReply struct {
 		item
 		Parent *string `json:"parentId"`
 	}
+}
+
+// The browser sets Mismatch before sending the operation. A different
+// account on a native reply also produces the same error, but may be too late.
+func (r browserReply) initialMutationEffect(err error) core.Change {
+	if r.Mismatch && errors.Is(err, ErrWebsiteBindingMismatch) {
+		return core.Change{Effect: core.Unchanged}
+	}
+	return core.Change{Effect: core.Unknown}
 }
 
 func (s *BrowserSession) request(ctx context.Context, q browserRequest) (browserReply, error) {

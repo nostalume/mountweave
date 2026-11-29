@@ -210,7 +210,7 @@ func (d *Driver) sendPart(ctx context.Context, host *url.URL, full, token, id st
 	body := upload.Borrow(data)
 	defer body.Close()
 	size := int64(len(data))
-	request, err := multipartRequest(ctx, &target, path.Base(full), body, &size)
+	request, err := upload.MultipartRequest(ctx, target.String(), nil, "file", path.Base(full), body, &size)
 	if err != nil {
 		return false, core.Fail(core.InvalidRequest, privateError(err, token))
 	}

@@ -150,23 +150,7 @@ type iterator struct {
 func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.life.Err() != nil {
-		return nil, io.ErrClosedPipe
-	}
-	if n < 1 {
-		return nil, core.Fail(core.InvalidRequest, nil)
-	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(i.life, cancel)
-	defer cancel()
-	defer stop()
-	items, err := i.scan.next(call)
-	if cause := call.Err(); cause != nil {
-		if err == io.EOF {
-			err = nil
-		}
-		return nil, errors.Join(cause, err)
-	}
+	items, err := childscan.ReadPage(ctx, i.life, n, i.scan.next)
 	if err != nil && err != io.EOF {
 		return nil, err
 	}
@@ -213,12 +197,7 @@ func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOpti
 	if err != nil {
 		return core.Opened{}, err
 	}
-	switch resp.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		return d.cleanup.OpenBody(resp, o.Range, f.Filename)
-	default:
-		return core.Opened{}, errors.Join(responseError(resp.StatusCode), d.cleanup.CloseBody(resp.Body))
-	}
+	return d.cleanup.OpenDownload(resp, o.Range, f.Filename, responseError)
 }
 
 func (f mediaItem) downloadURL() (string, error) {

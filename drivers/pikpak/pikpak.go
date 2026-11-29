@@ -3,6 +3,7 @@ package pikpak
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -82,13 +83,23 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	return d, nil
 }
 
+const deviceIDBytes = 16
+
+// NewDeviceID creates a client identifier. Save it to reopen the same device.
+func NewDeviceID() (string, error) {
+	var id [deviceIDBytes]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(id[:]), nil
+}
+
 // ValidLocation checks the saved folder and device identifiers without a request.
 func ValidLocation(rootID, deviceID string) bool {
-	if len(deviceID) != 32 || rootID != "" && !validID(rootID) {
+	if len(deviceID) != hex.EncodedLen(deviceIDBytes) || rootID != "" && !validID(rootID) {
 		return false
 	}
-	var decoded [16]byte
-	_, err := hex.Decode(decoded[:], []byte(deviceID))
+	_, err := hex.DecodeString(deviceID)
 	return err == nil
 }
 

@@ -201,8 +201,11 @@ func (s *idProtocol) roundTrip(r *http.Request) (*http.Response, error) {
 			return jsonResponse(r, map[string]any{"drive_id": "drive", "file_id": e.id, "exist": false}), nil
 		}
 		return jsonResponse(r, e.metadata()), nil
-	case "/adrive/v1.0/openFile/delete":
+	case "/adrive/v1.0/openFile/delete", "/adrive/v1.0/openFile/recyclebin/trash":
 		e := s.entries[text("file_id")]
+		if e == nil || text("drive_id") != "drive" || (strings.HasSuffix(r.URL.Path, "/trash") && e.kind != "file") {
+			return nil, errors.New("wrong deletion target")
+		}
 		if s.asyncDelete {
 			s.deleteID, s.deletePolls = e.id, 0
 			return jsonResponse(r, map[string]any{"drive_id": "drive", "file_id": e.id, "async_task_id": "delete-task"}), nil
@@ -352,9 +355,20 @@ func TestIDMutationAndBoundedUploadWorkflow(t *testing.T) {
 	if change, err := c.Remove(ctx, "writer", core.Path("/cloud/other")); core.CodeOf(err) != core.UnsupportedOperation || change.Effect != core.Unchanged {
 		t.Fatal(change, err)
 	}
-	if _, err := c.Remove(ctx, "writer", core.Path("/cloud/other/new-name")); err != nil {
-		t.Fatal(err)
+	fileToTrash := core.Path("/cloud/other/new-name")
+	if change, err := c.Remove(ctx, "writer", fileToTrash, core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemovePermanent}); core.CodeOf(err) != core.UnsupportedOperation || change.Effect != core.Unchanged {
+		t.Fatal(change, err)
 	}
+	trash := core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemoveTrash}
+	if change, err := c.Remove(ctx, "writer", core.Path("/cloud/other"), trash); core.CodeOf(err) != core.UnsupportedOperation || change.Effect != core.Unchanged {
+		t.Fatal(change, err)
+	}
+	server.asyncDelete = true
+	if change, err := c.Remove(ctx, "writer", fileToTrash, trash); err != nil || change.Effect != core.Applied || server.deletePolls != 2 ||
+		server.calls["/adrive/v1.0/openFile/recyclebin/trash"] != 1 || server.calls["/adrive/v1.0/openFile/delete"] != 0 {
+		t.Fatal(change, err, server.deletePolls, server.calls)
+	}
+	server.asyncDelete = false
 	fault := errors.New("failed input EOF")
 	if change, err := c.Write(ctx, "writer", core.Path("/cloud/renamed/partial"), brokenEOF{strings.NewReader("abcdefg"), fault}, &n); !errors.Is(err, fault) || change.Effect != core.Incomplete {
 		t.Fatal(change, err)

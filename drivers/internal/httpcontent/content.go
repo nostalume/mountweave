@@ -255,6 +255,34 @@ func PrivateIOError(err error) error {
 	return ErrPrivateIO
 }
 
+// FailedEOF maps transport and cleanup EOF to an incomplete response, so it
+// cannot terminate enumeration. It preserves the error code and other causes.
+func FailedEOF(err error) error {
+	if !errors.Is(err, io.EOF) {
+		return err
+	}
+	causes := []error{errors.New(err.Error())}
+	var collect func(error)
+	collect = func(cause error) {
+		if !errors.Is(cause, io.EOF) {
+			causes = append(causes, cause)
+			return
+		}
+		switch failure := cause.(type) {
+		case interface{ Unwrap() []error }:
+			for _, child := range failure.Unwrap() {
+				collect(child)
+			}
+		case interface{ Unwrap() error }:
+			collect(failure.Unwrap())
+		default:
+			causes = append(causes, io.ErrUnexpectedEOF)
+		}
+	}
+	collect(err)
+	return core.Fail(core.CodeOf(err), errors.Join(causes...))
+}
+
 // ControlIOError retains the native cause without the URL wrapper.
 // A transport or cleanup EOF must not signal a successful listing end.
 func ControlIOError(err error) error {
@@ -277,6 +305,17 @@ type ResponseCleanup struct {
 type failedResponse struct {
 	body    io.Closer
 	private bool
+}
+
+// OpenDownload handles a terminal HTTP response after the Driver finishes
+// routing the request. Provider failure mapping receives the status alone.
+func (c *ResponseCleanup) OpenDownload(response *http.Response, wanted *core.Range, name string, failure func(int) error) (core.Opened, error) {
+	switch response.StatusCode {
+	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
+		return c.OpenBody(response, wanted, name)
+	default:
+		return core.Opened{}, errors.Join(failure(response.StatusCode), c.CloseBody(response.Body))
+	}
 }
 
 // OpenBody transfers a valid download body to the caller. The Driver retains

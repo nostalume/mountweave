@@ -84,11 +84,20 @@ func (w *Website) active(ctx context.Context) error {
 }
 
 type listing struct {
-	w      *Website
-	folder string
-	page   int
-	done   bool
-	closed bool
+	w                *Website
+	folder           string
+	page             int
+	trash            bool
+	done             bool
+	previousTrashIDs map[string]struct{}
+	life             context.Context
+	cancel           context.CancelFunc
+	mu               sync.Mutex
+}
+
+func (w *Website) list(folder string, trash bool) core.Iterator {
+	life, cancel := context.WithCancel(context.Background())
+	return &listing{w: w, folder: folder, trash: trash, life: life, cancel: cancel}
 }
 
 func (l *listing) read(ctx context.Context) ([]item, error) {
@@ -99,54 +108,76 @@ func (l *listing) read(ctx context.Context) ([]item, error) {
 		return nil, io.EOF
 	}
 	page := l.page + 1
+	operation, limit := "list", pageSize
+	if l.trash {
+		operation, limit = "recycle-list", trashPageSize
+	}
 	result, err := l.w.session.request(ctx, websiteRequest{
-		Operation: "list", Account: l.w.account, ID: l.folder, Page: page,
+		Operation: operation, Account: l.w.account, ID: l.folder, Page: page,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if result.Folder != l.folder || result.Page != page || result.Count == nil ||
-		*result.Count < 0 || result.Items == nil || len(result.Items) > pageSize {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Tianyi folder page"))
+		*result.Count < 0 || result.Items == nil || len(result.Items) > limit {
+		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Tianyi listing page"))
+	}
+	width := uint64(limit)
+	offset, count := uint64(l.page)*width, uint64(*result.Count)
+	remaining := count - min(count, offset)
+	if uint64(len(result.Items)) != min(remaining, width) {
+		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("Tianyi page did not cover the reported entries"))
 	}
 	seen := make(map[string]struct{}, len(result.Items))
 	for _, child := range result.Items {
 		if !objectID(child.ID) || child.ID == rootID || child.ID == l.folder || (!child.Folder && child.ID[0] == '-') {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Tianyi child identity"))
 		}
-		if _, exists := seen[child.ID]; exists {
+		_, repeated := l.previousTrashIDs[child.ID]
+		if _, exists := seen[child.ID]; exists || repeated {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("repeated Tianyi child identity"))
 		}
 		seen[child.ID] = struct{}{}
 		if !core.ValidName(child.Name) {
 			return nil, core.Fail(core.UnrepresentableName, nil)
 		}
-		if !child.Folder && (child.Size == nil || *child.Size < 0) {
+		if !child.Folder && (child.Size == nil && !l.trash || child.Size != nil && *child.Size < 0) {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Tianyi file size"))
 		}
 	}
-	offset := uint64(l.page) * pageSize
-	count := uint64(*result.Count)
-	if len(result.Items) != 0 && offset+uint64(len(result.Items)) > count ||
-		offset+pageSize < count && len(result.Items) != pageSize ||
-		offset+pageSize >= count && offset < count && offset+uint64(len(result.Items)) != count {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("Tianyi page did not cover the reported directory entries"))
+	if err := l.w.active(ctx); err != nil {
+		return nil, err
 	}
-	l.page, l.done = page, offset+pageSize >= count
+	l.page, l.done = page, remaining <= width
 	if l.done {
+		l.previousTrashIDs = nil
 		return result.Items, io.EOF
+	}
+	if l.trash {
+		l.previousTrashIDs = seen
 	}
 	return result.Items, nil
 }
 
 func (l *listing) Next(ctx context.Context, n int) ([]core.Metadata, error) {
-	if l.closed {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.life.Err() != nil {
 		return nil, io.ErrClosedPipe
 	}
 	if n < 1 {
 		return nil, core.Fail(core.InvalidRequest, nil)
 	}
-	items, err := l.read(ctx)
+	call, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(l.life, cancel)
+	defer func() { stop(); cancel() }()
+	items, err := l.read(call)
+	if closed := l.life.Err(); closed != nil {
+		return nil, closed
+	}
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
 	values := make([]core.Metadata, len(items))
 	for i, entry := range items {
 		values[i] = entry.metadata()
@@ -154,7 +185,13 @@ func (l *listing) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	return values, err
 }
 
-func (l *listing) Close() error { l.closed = true; return nil }
+func (l *listing) Close() error {
+	l.cancel()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.previousTrashIDs = nil
+	return nil
+}
 
 func (i item) metadata() core.Metadata {
 	if i.Folder {
@@ -178,7 +215,7 @@ func (w *Website) resolve(ctx context.Context, path core.NativeAddress) (item, e
 		return selected, nil
 	}
 	budget := 256
-	for _, name := range strings.Split(path.Value()[1:], "/") {
+	for name := range strings.SplitSeq(path.Value()[1:], "/") {
 		if !selected.Folder {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
@@ -230,7 +267,18 @@ func (w *Website) Enumerate(ctx context.Context, query core.NativeQuery) (core.I
 	if !folder.Folder {
 		return nil, core.Fail(core.NotDirectory, nil)
 	}
-	return &listing{w: w, folder: folder.ID}, nil
+	return w.list(folder.ID, false), nil
+}
+
+// EnumerateTrash opens the recycle view for the selected personal drive root.
+func (w *Website) EnumerateTrash(ctx context.Context, address core.NativeAddress) (core.Iterator, error) {
+	if err := w.active(ctx); err != nil {
+		return nil, err
+	}
+	if address != core.NativePath("/") || w.root.ID != rootID {
+		return nil, core.Fail(core.UnsupportedOperation, nil)
+	}
+	return w.list(rootID, true), nil
 }
 
 func verifySelection(read core.ReadSelection) error {

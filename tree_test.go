@@ -712,6 +712,58 @@ func TestSubtreeRemovalAuthorityAndFallback(t *testing.T) {
 	}
 }
 
+func TestStrictTreeRemoval(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "tree"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "tree/a", []byte("a"))
+	write(t, dir, "tree/b", []byte("b"))
+	blockChild := true
+	c := newCore(t, core.Options{Authorize: func(_ context.Context, _ core.Principal, action core.Action, addr core.Address) error {
+		if blockChild && action == core.PurgeAction && addr == core.Path("/files/tree/b") {
+			return errors.New("cannot permanently remove b")
+		}
+		return nil
+	}})
+	defer closeCore(t, c)
+	d, err := local.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installCopyMount(t, c, "/files", d)
+	target := core.Path("/files/tree")
+	limits := core.TreeOptions{MaxEntries: 10, MaxPlanBytes: 128}
+	purge := core.DirectoryRemoveOptions{Disposition: core.RemovePermanent}
+	trash := core.DirectoryRemoveOptions{Scope: core.Subtree, Disposition: core.RemoveTrash}
+	for _, test := range []struct {
+		options core.DirectoryRemoveOptions
+		code    core.Code
+	}{
+		{purge, core.PermissionDenied},
+		{trash, core.UnsupportedOperation},
+	} {
+		got, err := c.RemoveTree(ctx, "alice", target, limits, test.options)
+		if got.Change.Effect != core.Unchanged || core.CodeOf(err) != test.code {
+			t.Fatal(got, err)
+		}
+		for _, name := range []string{"a", "b"} {
+			if _, err := os.Stat(filepath.Join(dir, "tree", name)); err != nil {
+				t.Fatal(name, err)
+			}
+		}
+	}
+	blockChild = false
+	got, err := c.RemoveTree(ctx, "alice", target, limits, purge)
+	if got.Change.Effect != core.Applied || len(got.Items) != 3 || got.Items[2].RelativePath != "/" || err != nil {
+		t.Fatal(got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "tree")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
 func TestTreeRemovalEffectsAndCleanup(t *testing.T) {
 	for _, mode := range []string{"cancel", "retire", "close-fault", "prepare", "read-only", "permission", "rebind"} {
 		t.Run(mode, func(t *testing.T) {

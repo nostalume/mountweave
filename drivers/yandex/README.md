@@ -38,6 +38,7 @@ downloads and redacts capability details from failed exchanges and cleanup.
 | --- | --- |
 | Stat | One resources query with path, type, size and modification observations |
 | List | Native offset/limit/total page, followed by Core public pagination/replay |
+| Recycle bin listing | Personal disk root only, with native item identity and original path |
 | Open | File download capability, then direct content GET; no preliminary Stat/HEAD |
 | Copy | Existing Core composition, verified as a source to Local |
 | Mkdir | Native PUT; 201 confirms completion, 202 waits for its operation |
@@ -84,7 +85,13 @@ response closes remain Driver-owned and are retried by Driver.Close; borrowed
 clients and transports stay open. Custom host transports must also avoid
 replaying uncertain mutations or changing synchronous/recursive intent.
 
-Current capabilities are Driver, DirectoryMaker and SubtreeRemover. Ordinary
+Recycle listing uses the authenticated Trash root and verifies the original path
+and native Trash identity on each row. Distinct identities can have the same
+original path. Application roots and partial mounts cannot enumerate this
+account-wide collection. The [native metadata contract](https://yandex.ru/dev/yandex-360/disk/rest/ru/reference/meta) documents both paths.
+
+Current capabilities are Driver, DirectoryMaker, SubtreeRemover and TrashLister.
+Ordinary
 Remove, exact-target exclusive writing, complete Publisher, Move, binding,
 NoFollow, sharing and native continuation are not declared. An upload overwrite
 flag alone does not establish final exclusion or complete-publication guarantees.

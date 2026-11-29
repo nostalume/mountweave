@@ -3,12 +3,69 @@ package dropbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path"
 	"strings"
 
 	core "github.com/nostalume/mountweave"
 )
+
+// RemoveWithDisposition recycles a regular file at the selected native revision.
+func (d *Driver) RemoveWithDisposition(ctx context.Context, address core.NativeAddress, options core.RemoveOptions) (change core.Change, err error) {
+	change.Effect = core.Unchanged
+	if !d.allowCreate || address.Namespace() != core.TreeNamespace ||
+		options.Disposition != core.RemoveTrash || !options.When.Empty() ||
+		(options.Target != "" && options.Target != core.RemoveNonDirectory) {
+		return change, core.Fail(core.UnsupportedOperation, nil)
+	}
+	file, err := d.resolve(ctx, address.Value())
+	if err != nil {
+		return change, err
+	}
+	if file.meta.Kind != core.File || file.symlink {
+		return change, core.Fail(core.NotFile, nil)
+	}
+	if file.revision == "" {
+		return change, core.Fail(core.InvalidUpstreamResponse, errors.New("Dropbox did not supply the file revision"))
+	}
+	req, err := rpcRequest(ctx, "/files/delete_v2", map[string]string{"path": file.ID, "parent_rev": file.revision})
+	if err != nil {
+		return change, err
+	}
+	req.GetBody = nil
+	response, entered, err := d.do(req)
+	if entered {
+		change.Effect = core.Unknown
+	}
+	if err != nil {
+		return change, err
+	}
+	defer func() { err = errors.Join(err, d.closeBody(response.Body, false), ctx.Err()) }()
+	switch response.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		change.Effect = core.Unchanged
+		return change, core.Fail(core.UpstreamAccessDenied, nil)
+	case http.StatusConflict:
+		change.Effect = core.Unchanged
+		return change, core.Fail(core.UpstreamFailure, errors.New("Dropbox rejected recycling the selected file revision"))
+	case http.StatusTooManyRequests:
+		return change, core.Fail(core.UpstreamThrottled, nil)
+	default:
+		return change, core.Fail(core.UpstreamFailure, fmt.Errorf("Dropbox recycle returned HTTP %d", response.StatusCode))
+	}
+	var reply struct {
+		Metadata nativeMetadata `json:"metadata"`
+	}
+	if err := d.readJSON(response, &reply, false); err != nil {
+		return change, err
+	}
+	if m := reply.Metadata; m.Tag != "file" || m.ID != file.ID || m.Revision != file.revision {
+		return change, core.Fail(core.InvalidUpstreamResponse, errors.New("Dropbox recycle receipt did not match the selected file and revision"))
+	}
+	return core.Change{Effect: core.Applied, Before: core.TargetPresent}, nil
+}
 
 // Relocate moves a selected native item to an exact child of an admitted parent.
 func (d *Driver) Relocate(ctx context.Context, source, target core.NativeAddress, policies ...core.MoveOptions) (core.Change, error) {
@@ -116,6 +173,7 @@ func (d *Driver) relocate(ctx context.Context, source, target core.NativeAddress
 }
 
 var (
+	_ core.DispositionRemover = (*Driver)(nil)
 	_ core.Relocator          = (*Driver)(nil)
 	_ core.DirectoryRelocator = (*Driver)(nil)
 )

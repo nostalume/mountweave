@@ -71,9 +71,7 @@ func Open(ctx context.Context, options Options) (*Driver, error) {
 		options.MaxResponseBytes = 4 << 20
 	}
 	d := &Driver{endpoint: api + url.PathEscape(options.Owner) + "/" + url.PathEscape(options.Repository),
-		client: *options.Client, limit: options.MaxResponseBytes}
-	d.client.Jar = nil
-	d.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client: httpcontent.IsolatedClient(options.Client), limit: options.MaxResponseBytes}
 	var commit struct {
 		Commit struct {
 			Tree struct {

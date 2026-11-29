@@ -2,12 +2,14 @@ package browser
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/fetch"
 	browserio "github.com/chromedp/cdproto/io"
 	"github.com/chromedp/cdproto/network"
@@ -58,25 +60,25 @@ func (r *browserDownloadBody) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	chunk, err := r.next(int64(min(len(p), 64<<10)))
+	n, eof, err := r.next(p)
 	if err != nil {
 		return 0, err
 	}
-	size := int64(len(chunk.Data))
-	if len(chunk.Data) > len(p) || (r.remaining >= 0 && size > r.remaining) {
-		return 0, core.Fail(core.InvalidUpstreamResponse, nil)
-	}
+	size := int64(n)
 	if r.remaining >= 0 {
+		if size > r.remaining {
+			return 0, core.Fail(core.InvalidUpstreamResponse, nil)
+		}
 		r.remaining -= size
 	}
-	n := copy(p, chunk.Data)
-	r.eof = chunk.EOF
+	r.eof = eof
 	if r.checkEOF && r.remaining == 0 && !r.eof {
-		end, err := r.next(1)
+		var end [1]byte
+		trailing, eof, err := r.next(end[:])
 		if err != nil {
 			return n, err
 		}
-		if !end.EOF || len(end.Data) != 0 {
+		if !eof || trailing != 0 {
 			return n, core.Fail(core.InvalidUpstreamResponse, nil)
 		}
 		r.eof = true
@@ -90,15 +92,48 @@ func (r *browserDownloadBody) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (r *browserDownloadBody) next(size int64) (browserio.ReadResult, error) {
-	chunk, err := chromedp.Call(r.ctx, browserio.Read, browserio.ReadParams{Handle: r.handle, Size: size})
+type browserChunk struct {
+	Data          string `json:"data"`
+	Base64Encoded bool   `json:"base64Encoded"`
+	EOF           bool   `json:"eof"`
+}
+
+var readBrowserChunk = cdp.Command[browserio.ReadParams, browserChunk]{Method: browserio.CommandRead}
+
+func (r *browserDownloadBody) next(p []byte) (int, bool, error) {
+	chunk, err := chromedp.Call(r.ctx, readBrowserChunk, browserio.ReadParams{
+		Handle: r.handle, Size: int64(min(len(p), 64<<10)),
+	})
 	if err != nil {
-		if err := r.ctx.Err(); err != nil {
-			return chunk, err
+		if cause := r.ctx.Err(); cause != nil {
+			return 0, false, cause
 		}
-		return chunk, core.Fail(core.UpstreamFailure, r.failure)
+		return 0, false, core.Fail(core.UpstreamFailure, r.failure)
 	}
-	return chunk, nil
+	n, err := chunk.decode(p)
+	return n, chunk.EOF, err
+}
+
+// Chromium's normal Base64 replies decode into p. AppendDecode also handles
+// wrapped data, for which its encoded-size estimate may require scratch space.
+func (chunk browserChunk) decode(p []byte) (int, error) {
+	if !chunk.Base64Encoded {
+		if len(chunk.Data) > len(p) {
+			return 0, core.Fail(core.InvalidUpstreamResponse, nil)
+		}
+		return copy(p, chunk.Data), nil
+	}
+	data, err := base64.StdEncoding.AppendDecode(p[:0:len(p)], []byte(chunk.Data))
+	if err != nil {
+		return 0, core.Fail(core.UpstreamFailure, err)
+	}
+	if len(data) > len(p) {
+		return 0, core.Fail(core.InvalidUpstreamResponse, nil)
+	}
+	if cap(data) > len(p) {
+		copy(p, data)
+	}
+	return len(data), nil
 }
 
 func (r *browserDownloadBody) Close() error { return r.close() }

@@ -60,6 +60,8 @@ type RemoveTarget string
 const (
 	RemoveNonDirectory   RemoveTarget = "non_directory"
 	RemoveEmptyDirectory RemoveTarget = "empty_directory"
+	// RemoveDirectoryTree is passed to DispositionRemover by RemoveTree only.
+	RemoveDirectoryTree RemoveTarget = "directory_tree"
 )
 
 type RemoveDisposition string

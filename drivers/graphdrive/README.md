@@ -89,6 +89,12 @@ requires write permission for this operation.
 
 [Create a Graph folder](https://learn.microsoft.com/en-us/graph/api/driveitem-post-children?view=graph-rest-1.0)
 
+On an ordinary drive mount, `Core.Remove` with `RemoveTrash` recycles one
+regular file by its native ID. The host must supply a token with Graph write
+permission. A `204` confirms the move to the recycle bin. Share mounts, folders,
+conditions, and permanent removal are outside this operation.
+[Delete a Graph DriveItem](https://learn.microsoft.com/en-us/graph/api/driveitem-delete?view=graph-rest-1.0)
+
 Every path segment is checked against the stored name before its ID is used.
 Native case-insensitive lookup therefore does not authorize a different spelling.
 Remote-item references and packages are not followed or silently omitted. An

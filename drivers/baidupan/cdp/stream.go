@@ -72,7 +72,7 @@ func (s *Session) Account(ctx context.Context) (string, error) {
 		return "", transport.TransferFailure(ctx, call, "could not confirm the Baidu website account")
 	}
 	if id == "" {
-		return "", core.Fail(core.UpstreamAccessDenied, errors.New("Baidu website sign-in required"))
+		return "", core.Fail(core.UpstreamAccessDenied, baidupan.ErrWebsiteSignIn)
 	}
 	return id, nil
 }
@@ -274,7 +274,7 @@ func (s *Session) checkAccount(ctx context.Context, expected string) error {
 		return err
 	}
 	if account != expected {
-		return core.Fail(core.UpstreamAccessDenied, errors.New("Baidu website account changed"))
+		return core.Fail(core.UpstreamAccessDenied, baidupan.ErrWebsiteBindingMismatch)
 	}
 	return nil
 }

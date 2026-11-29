@@ -1,7 +1,6 @@
 package mediafire
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -66,7 +65,8 @@ type WebsiteOptions struct {
 
 type Website struct {
 	*Driver
-	upload *upload.Staging
+	upload       *upload.Staging
+	personalRoot bool
 }
 
 type websiteAccess struct {
@@ -113,7 +113,7 @@ func OpenWebsite(ctx context.Context, o WebsiteOptions) (*Website, error) {
 		return nil, err
 	}
 	d.website.release = o.Release
-	return &Website{Driver: d, upload: upload}, nil
+	return &Website{Driver: d, upload: upload, personalRoot: o.RootPath == "/" && d.root == "myfiles"}, nil
 }
 
 func (w *Website) RootID() string { return w.root }
@@ -230,8 +230,11 @@ func (w *Website) Remove(ctx context.Context, p core.NativeAddress, options ...c
 }
 
 func (w *Website) RemoveWithDisposition(ctx context.Context, target core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
-	if options.Disposition != core.RemoveTrash {
+	if options.Disposition != core.RemoveTrash || !options.When.Empty() {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
+	if options.Target == core.RemoveDirectoryTree {
+		return w.recycle(ctx, target, core.Directory)
 	}
 	options.Disposition = ""
 	return w.Remove(ctx, target, options)
@@ -307,11 +310,20 @@ func websiteError(ctx context.Context, err error) error {
 	return err
 }
 
-func (d *Driver) listWebsite(ctx context.Context, q WebsiteListRequest) (receipt, error) {
+func (d *Driver) listWebsite(ctx context.Context, q WebsiteListRequest, trash *BrowserSession) (receipt, error) {
 	if err := d.active(ctx); err != nil {
 		return receipt{}, err
 	}
-	page, err := d.website.session.List(ctx, q)
+	action := "folder/get_content"
+	var page WebsitePage
+	var err error
+	if trash == nil {
+		page, err = d.website.session.List(ctx, q)
+	} else {
+		action = "device/get_trash"
+		r, callErr := trash.request(ctx, browserRequest{Operation: "list-trash", Account: d.website.account, List: q})
+		page, err = WebsitePage{Account: r.Account, Status: r.Status, Body: r.Body}, callErr
+	}
 	if err := websiteError(ctx, err); err != nil {
 		return receipt{}, err
 	}
@@ -321,8 +333,10 @@ func (d *Driver) listWebsite(ctx context.Context, q WebsiteListRequest) (receipt
 	if err := d.website.checkAccount(page.Account); err != nil {
 		return receipt{}, err
 	}
-	res := &http.Response{StatusCode: page.Status, Body: io.NopCloser(bytes.NewReader(page.Body))}
-	return d.decodeReceipt(res, "folder/get_content")
+	if int64(len(page.Body)) > d.limit {
+		return receipt{}, receiptReadError(page.Status, core.Fail(core.ResponseBudgetExceeded, nil))
+	}
+	return decodeReceipt(page.Body, page.Status, action)
 }
 
 func (d *Driver) downloadWebsite(ctx context.Context, file item) (core.Opened, error) {

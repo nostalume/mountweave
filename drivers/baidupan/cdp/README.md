@@ -6,6 +6,9 @@ Pass `Session.ReadPage` to `baidupan.OpenWebsite`. It opens a personal folder in
 directory request and completed response, and advances the native list by
 scrolling after a full page. Directory reads share the tab with file capture.
 
+Pass `Session.ReadTrashPage` as the optional website recycle-bin reader.
+It observes the personal recycle view's native page in the same tab.
+
 `Session.CaptureOriginal` takes a verified `baidupan.WebsiteFile` and a callback
 that starts an established ordinary-download action. It checks the grant and
 redirect chain and retains the tab until the response body closes. The website

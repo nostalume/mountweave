@@ -211,21 +211,18 @@ func (c *Core) resolveLocked(p string) (*location, []string, error) {
 		}
 		return at, nil, nil
 	}
+	prefix := p
+	if p != "/" {
+		prefix += "/"
+	}
 	names := make(map[string]bool)
 	for root, b := range c.bindings {
-		if !b.active || b.mount.retiring {
+		rest, ok := strings.CutPrefix(root, prefix)
+		if !b.active || b.mount.retiring || !ok || rest == "" {
 			continue
 		}
-		prefix := p
-		if prefix != "/" {
-			prefix += "/"
-		}
-		if strings.HasPrefix(root, prefix) {
-			rest := strings.TrimPrefix(root, prefix)
-			if rest != "" {
-				names[strings.SplitN(rest, "/", 2)[0]] = true
-			}
-		}
+		child, _, _ := strings.Cut(rest, "/")
+		names[child] = true
 	}
 	if p != "/" && len(names) == 0 {
 		return nil, nil, Fail(NotFound, nil)

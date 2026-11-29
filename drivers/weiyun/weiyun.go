@@ -178,53 +178,49 @@ type clientHeader struct {
 var caller = clientHeader{Qua: "GO_1.24.0_MOUNTWEAVE_0.1.0", Version: "1.0.6"}
 
 // The published stateless caller POSTs tools/call and decodes JSON inside MCP text content.
-func (d *Driver) call(ctx context.Context, tool string, arguments any, out interface{ failure(bool) error }) (err error) {
+func (d *Driver) call(ctx context.Context, tool string, arguments any, out any) (isError bool, err error) {
 	if err := d.check(ctx); err != nil {
-		return err
+		return false, err
 	}
 	id := d.requestID.Add(1)
 	payload, err := mcptool.MarshalCall(id, tool, arguments)
 	if err != nil {
-		return core.Fail(core.InvalidRequest, nil)
+		return false, core.Fail(core.InvalidRequest, nil)
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return false, core.Fail(core.InvalidRequest, nil)
+	}
 	req.Header.Set("WyHeader", "mcp_token="+d.token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Encoding", "identity")
 	response, err := d.api.Do(req)
 	if err != nil {
-		return errors.Join(httpcontent.UpstreamIOError(err), ctx.Err())
+		return false, errors.Join(httpcontent.UpstreamIOError(err), ctx.Err())
 	}
-	var isToolError bool
-	defer func() {
-		err = errors.Join(err, d.cleanup.CloseBody(response.Body), ctx.Err())
-		if err == nil {
-			err = out.failure(isToolError)
-		}
-	}()
+	defer func() { err = errors.Join(err, d.cleanup.CloseBody(response.Body), ctx.Err()) }()
 	if response.StatusCode != http.StatusOK {
-		return responseError(response.StatusCode)
+		return false, responseError(response.StatusCode)
 	}
 	data, err := httpcontent.ReadIdentity(response, d.limit)
 	if err != nil {
-		return err
+		return false, err
 	}
 	reply, err := mcptool.DecodeReply(data, id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if reply.ErrorCode != nil {
-		return core.Fail(core.UpstreamFailure, &APIError{Code: *reply.ErrorCode})
+		return false, core.Fail(core.UpstreamFailure, &APIError{Code: *reply.ErrorCode})
 	}
 	if strings.HasPrefix(strings.TrimSpace(reply.Text), "{") && json.Unmarshal([]byte(reply.Text), out) == nil {
-		isToolError = reply.IsError
-		return nil
+		return reply.IsError, nil
 	}
 	if reply.IsError {
-		return core.Fail(core.UpstreamFailure, errors.New("Weiyun MCP tool failed"))
+		return false, core.Fail(core.UpstreamFailure, errors.New("Weiyun MCP tool failed"))
 	}
-	return core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Weiyun MCP tool result"))
+	return false, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Weiyun MCP tool result"))
 }
 
 type nativeResult struct {

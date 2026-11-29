@@ -102,6 +102,13 @@
 // invalidated by this coordination. Already-admitted reads may finish with an
 // earlier observation; enumeration is not a snapshot.
 //
+// Core.List with Trash(mount) requires an exact primary tree mount and
+// TrashListAction. This is a separate grant for all historical entries in
+// that mount's recycle bin and is renewed on continuation. Ordinary lists
+// use ListAction. A recycled entry has no live address. Recycle describes any
+// verified historical location and deletion time. Neither selects an item for
+// restoration or permanent removal.
+//
 // Protocol delivery belongs to the packages under protocols/. The JSON HTTP
 // wire contract is maintained by protocols/httpapi and api/openapi.json.
 //

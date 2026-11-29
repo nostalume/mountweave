@@ -23,6 +23,7 @@ import (
 )
 
 const nativeName = "p%+中"
+const nativeRevision = "015a01044acb99900000001aa8954d0"
 const nativeCursor = "opaque %+中"
 
 type wire func(*http.Request) (*http.Response, error)
@@ -68,7 +69,7 @@ func metadata(id, name string, folder bool) map[string]any {
 	}
 	f[".tag"] = "file"
 	f["size"] = 6
-	f["rev"] = "015a01044acb99900000001aa8954d0"
+	f["rev"] = nativeRevision
 	f["client_modified"] = "2026-11-08T01:02:03Z"
 	f["server_modified"] = "2026-11-08T01:02:03Z"
 	f["is_downloadable"] = true
@@ -152,6 +153,20 @@ func (s *fixture) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"account_id": "dbid:account", "root_info": map[string]string{".tag": "team", "root_namespace_id": "team-ns", "home_namespace_id": "home-ns", "home_path": "/Member"}})
+	case "/2/files/delete_v2":
+		if selection != "root:team-ns" || path != "id:blob" || arg["parent_rev"] != nativeRevision {
+			nativeError(w, 400, "unbound recycle request")
+			return
+		}
+		if mode == "trash-conflict" {
+			nativeError(w, 409, "path_write")
+			return
+		}
+		entry := metadata(path, nativeName, false)
+		if mode == "trash-wrong-revision" {
+			entry["rev"] = "012345678"
+		}
+		json.NewEncoder(w).Encode(map[string]any{"metadata": entry})
 	case "/2/files/move_v2":
 		to, _ := arg["to_path"].(string)
 		parent, name, ok := strings.Cut(to, "/")
@@ -474,7 +489,7 @@ func setup(t *testing.T) (*fixture, *Driver, *core.Core, *core.Mount, Options) {
 		if (uploading || strings.Contains(r.URL.Path, "/files/download") || strings.Contains(r.URL.Path, "/files/export")) != (r.URL.Host == "content.dropboxapi.com") {
 			return nil, errors.New("wrong native API host")
 		}
-		if (uploading || r.URL.Path == "/2/files/move_v2") && r.GetBody != nil {
+		if (uploading || r.URL.Path == "/2/files/move_v2" || r.URL.Path == "/2/files/delete_v2") && r.GetBody != nil {
 			return nil, errors.New("mutation request enabled body replay")
 		}
 		call := r.Clone(r.Context())
@@ -610,6 +625,48 @@ func TestExclusiveRelocation(t *testing.T) {
 		if got.Destination != tc.destination || got.Source.Effect != tc.effect || got.Target.Effect != tc.effect ||
 			core.CodeOf(err) != tc.code || s.count("/2/files/move_v2") != before+1 {
 			t.Fatalf("%s: %+v, %v", tc.mode, got, err)
+		}
+	}
+}
+
+func TestTrashSelectedFile(t *testing.T) {
+	s, reader, c, _, opts := setup(t)
+	ctx := t.Context()
+	trash := core.RemoveOptions{Disposition: core.RemoveTrash, Target: core.RemoveNonDirectory}
+	if change, err := reader.RemoveWithDisposition(ctx, core.NativePath("/"+nativeName), trash); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation {
+		t.Fatal("read-only mount allowed trash", change, err)
+	}
+	opts.Root, opts.AllowCreate = AccountRoot(), true
+	d, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Install("/trash", d); err != nil {
+		t.Fatal(errors.Join(err, d.Close()))
+	}
+	if got, err := c.Remove(ctx, "u", core.Path("/trash/Dir"), trash); got.Effect != core.Unchanged || core.CodeOf(err) != core.NotFile {
+		t.Fatal("directory accepted", got, err)
+	}
+	permanent := trash
+	permanent.Disposition = core.RemovePermanent
+	if got, err := c.Remove(ctx, "u", core.Path("/trash/"+nativeName), permanent); got.Effect != core.Unchanged ||
+		core.CodeOf(err) != core.UnsupportedOperation || s.count("/2/files/delete_v2") != 0 {
+		t.Fatal("invalid scope reached upstream deletion", got, err)
+	}
+	for _, test := range []struct {
+		mode   string
+		effect core.Effect
+		code   core.Code
+	}{
+		{"", core.Applied, core.CodeOf(nil)},
+		{"trash-conflict", core.Unchanged, core.UpstreamFailure},
+		{"trash-wrong-revision", core.Unknown, core.InvalidUpstreamResponse},
+	} {
+		s.set(test.mode)
+		before := s.count("/2/files/delete_v2")
+		got, err := c.Remove(ctx, "u", core.Path("/trash/"+nativeName), trash)
+		if got.Effect != test.effect || core.CodeOf(err) != test.code || s.count("/2/files/delete_v2") != before+1 {
+			t.Fatal(test.mode, got, err)
 		}
 	}
 }

@@ -53,6 +53,13 @@ unavailable.
 [File deletion](https://www.mediafire.com/developers/core_api/1.5/file/#delete) ·
 [Folder deletion](https://www.mediafire.com/developers/core_api/1.5/folder/#delete)
 
+The personal My Files root supports browsing its recycle bin through a
+BrowserSession. Files and folders use separate native chunks. Recycle
+entries carry their names and any deletion time with an explicit offset.
+MediaFire's response omits the original location.
+
+[Recycle listing](https://www.mediafire.com/developers/core_api/1.5/device/#get_trash)
+
 With WebsiteOptions.Upload configured, Core.Write can exclusively create a
 nonempty file through a BrowserSession. The host supplies an existing private
 staging directory and a per-mount byte budget. The driver validates the input to

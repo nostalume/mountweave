@@ -151,14 +151,14 @@ func (d *Driver) resolve(ctx context.Context, a core.NativeAddress) (item, error
 	if a.Value() == "/" {
 		return current, nil
 	}
-	for _, name := range strings.Split(a.Value()[1:], "/") {
+	for name := range strings.SplitSeq(a.Value()[1:], "/") {
 		if current.kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
 		scan := children{driver: d, parent: current.ID}
 		found, exists, err := childscan.Unique(ctx, name, func(ctx context.Context) ([]item, error) {
 			return scan.next(ctx, nativePage)
-		}, func(f item) (string, string) { return string(f.kind) + ":" + f.ID, f.Name })
+		}, func(f item) ([2]string, string) { return [2]string{string(f.kind), f.ID}, f.Name })
 		if err != nil {
 			return item{}, err
 		}
@@ -241,10 +241,5 @@ func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOpti
 	if err != nil {
 		return core.Opened{}, err
 	}
-	switch response.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		return d.cleanup.OpenBody(response, o.Range, f.Name)
-	default:
-		return core.Opened{}, errors.Join(responseError(response.StatusCode), d.cleanup.CloseBody(response.Body))
-	}
+	return d.cleanup.OpenDownload(response, o.Range, f.Name, responseError)
 }

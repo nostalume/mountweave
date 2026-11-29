@@ -145,7 +145,8 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 	}
 	shareURL := opts.ShareURL
 	opts.ShareURL = ""
-	d := &Driver{opts: opts, api: isolatedClient(opts.APIClient), content: isolatedClient(opts.ContentClient),
+	api, content := httpcontent.IsolatedClient(opts.APIClient), httpcontent.IsolatedClient(opts.ContentClient)
+	d := &Driver{opts: opts, api: &api, content: &content,
 		readOnly: shareURL != "", pending: make(map[uint64]pendingUpload)}
 	if shareURL != "" {
 		if d.opts.MaxResponseBytes == 0 {
@@ -202,13 +203,6 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 	}
 	d.root = root
 	return d, nil
-}
-
-func isolatedClient(client *http.Client) *http.Client {
-	copy := *client
-	copy.Jar = nil
-	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &copy
 }
 
 func (d *Driver) apiURL(route string) string { return d.opts.Endpoint + "/v1.0" + route }

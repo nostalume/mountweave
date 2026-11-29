@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"path"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,9 +37,7 @@ type Driver struct {
 	api, content           http.Client
 	limit                  int64
 	closed                 atomic.Bool
-	mu                     sync.Mutex
-	failed                 []io.Closer
-	protected              httpcontent.ResponseCleanup
+	cleanup                httpcontent.ResponseCleanup
 }
 
 // Open validates options and confirms the directory root. A non-nil failed
@@ -77,22 +74,16 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	if api == nil {
 		api = http.DefaultClient
 	}
-	content := o.ContentClient
-	if content == nil {
-		content = &http.Client{}
-	}
-	d := &Driver{endpoint: endpoint, root: root, token: o.Token, api: *api, content: *content, limit: o.MaxResponseBytes}
+	d := &Driver{endpoint: endpoint, root: root, token: o.Token, limit: o.MaxResponseBytes,
+		api: httpcontent.IsolatedClient(api), content: httpcontent.IsolatedClient(o.ContentClient)}
 	if !strings.HasPrefix(root, "app:") {
 		d.canonical = root
 	}
-	d.api.Jar, d.content.Jar = nil, nil
-	refuse := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	d.api.CheckRedirect = refuse
 	d.content.CheckRedirect = func(req *http.Request, via []*http.Request) (err error) {
 		defer func() {
 			body := req.Response.Body
 			req.Response.Body = http.NoBody
-			err = errors.Join(err, d.protected.CloseBody(body))
+			err = errors.Join(err, d.cleanup.CloseBody(body))
 		}()
 		u := req.URL
 		if len(via) == 0 || len(via) >= 10 || req.Method != "GET" || u.Host == "" ||
@@ -179,36 +170,28 @@ func (d *Driver) request(ctx context.Context, method string, target *url.URL) (*
 	}
 	response, err := d.api.Do(req)
 	if err != nil {
+		err = httpcontent.ControlIOError(err)
 		if response != nil {
-			err = errors.Join(err, d.closeBody(response.Body))
+			err = errors.Join(err, d.cleanup.CloseControlBody(response.Body))
 		}
-		return nil, networkError(ctx, err)
+		return nil, errors.Join(core.Fail(core.UpstreamFailure, err), ctx.Err())
 	}
 	return response, nil
-}
-
-func networkError(ctx context.Context, err error) error {
-	var failure *url.Error
-	if errors.As(err, &failure) {
-		err = failure.Err
-	}
-	err = failedEOF(err)
-	return errors.Join(core.Fail(core.UpstreamFailure, err), ctx.Err())
 }
 
 // The valid result distinguishes a complete typed JSON receipt from independent
 // response cleanup errors. A partial decoder output is never confirmation.
 func (d *Driver) decode(response *http.Response, output any, expected ...int) (valid bool, err error) {
-	defer func() { err = errors.Join(err, d.closeBody(response.Body)) }()
+	defer func() { err = errors.Join(err, d.cleanup.CloseControlBody(response.Body)) }()
 	if encoding := response.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
 		return false, core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, d.limit+1))
 	if int64(len(data)) > d.limit {
-		return false, errors.Join(core.Fail(core.ResponseBudgetExceeded, nil), failedEOF(err))
+		return false, errors.Join(core.Fail(core.ResponseBudgetExceeded, nil), httpcontent.FailedEOF(err))
 	}
 	if err != nil {
-		return false, failedEOF(err)
+		return false, httpcontent.FailedEOF(err)
 	}
 	status := http.StatusOK
 	if len(expected) != 0 {
@@ -221,15 +204,6 @@ func (d *Driver) decode(response *http.Response, output any, expected ...int) (v
 		return false, core.Fail(core.InvalidUpstreamResponse, err)
 	}
 	return true, nil
-}
-
-// Only validated native enumeration EOF means completion. Physical I/O and
-// cleanup EOF failures must never become a terminal Core page.
-func failedEOF(err error) error {
-	if errors.Is(err, io.EOF) {
-		return fmt.Errorf("native I/O failed: %v: %w", err, io.ErrUnexpectedEOF)
-	}
-	return err
 }
 
 func statusError(status int, data []byte) error {
@@ -249,32 +223,11 @@ func statusError(status int, data []byte) error {
 	return core.Fail(code, fmt.Errorf("Yandex returned HTTP %d: %s", status, strings.TrimSpace(string(data))))
 }
 
-func (d *Driver) closeBody(body io.Closer) error {
-	if body == nil {
-		return nil
-	}
-	err := failedEOF(body.Close())
-	if err != nil {
-		d.mu.Lock()
-		d.failed = append(d.failed, body)
-		d.mu.Unlock()
-	}
-	return err
-}
-
 // Close retries owned response cleanup. Core has canceled and joined active
 // uses; borrowed clients and transports remain host-owned.
 func (d *Driver) Close() error {
 	d.closed.Store(true)
-	d.mu.Lock()
-	failed := d.failed
-	d.failed = nil
-	d.mu.Unlock()
-	var err error
-	for _, body := range failed {
-		err = errors.Join(err, d.closeBody(body))
-	}
-	return errors.Join(err, d.protected.Retry())
+	return d.cleanup.Retry()
 }
 
 // App-folder requests retain app:/ authorization scope even when the API
@@ -284,12 +237,13 @@ func (d *Driver) observed(target string) string {
 }
 
 type resource struct {
-	Name     string        `json:"name"`
-	Path     string        `json:"path"`
-	Type     string        `json:"type"`
-	Size     *int64        `json:"size"`
-	Modified *time.Time    `json:"modified"`
-	Embedded *resourcePage `json:"_embedded"`
+	Name       string        `json:"name"`
+	Path       string        `json:"path"`
+	OriginPath string        `json:"origin_path"`
+	Type       string        `json:"type"`
+	Size       *int64        `json:"size"`
+	Modified   *time.Time    `json:"modified"`
+	Embedded   *resourcePage `json:"_embedded"`
 }
 
 type resourcePage struct {
@@ -312,6 +266,10 @@ func (r resource) metadata(expected string) (core.Metadata, error) {
 	if r.Name != name && name != "" {
 		return core.Metadata{}, core.Fail(core.InvalidUpstreamResponse, errors.New("resource name differs from requested name"))
 	}
+	return r.metadataValue()
+}
+
+func (r resource) metadataValue() (core.Metadata, error) {
 	meta := core.Metadata{Name: r.Name, Kind: core.Directory, ModifiedAt: r.Modified}
 	switch r.Type {
 	case "dir":
@@ -439,16 +397,16 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, o core.OpenOpti
 	if err != nil {
 		failure := core.Fail(core.UpstreamFailure, httpcontent.PrivateIOError(err))
 		if response != nil {
-			return core.Opened{}, errors.Join(failure, d.protected.CloseBody(response.Body), ctx.Err())
+			return core.Opened{}, errors.Join(failure, d.cleanup.CloseBody(response.Body), ctx.Err())
 		}
 		return core.Opened{}, errors.Join(failure, ctx.Err())
 	}
 	switch response.StatusCode {
 	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
 	default:
-		return core.Opened{}, errors.Join(statusError(response.StatusCode, nil), d.protected.CloseBody(response.Body))
+		return core.Opened{}, errors.Join(statusError(response.StatusCode, nil), d.cleanup.CloseBody(response.Body))
 	}
-	opened, err := d.protected.OpenBody(response, o.Range, path.Base(p.Value()))
+	opened, err := d.cleanup.OpenBody(response, o.Range, path.Base(p.Value()))
 	if err != nil {
 		return core.Opened{}, err
 	}
@@ -456,7 +414,7 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, o core.OpenOpti
 		opened.Metadata.Evidence.Validator.Tag = tag
 	}
 	if err := o.Selection.Check(opened.Metadata.Evidence); err != nil {
-		return core.Opened{}, errors.Join(err, d.protected.CloseBody(opened.Body))
+		return core.Opened{}, errors.Join(err, d.cleanup.CloseBody(opened.Body))
 	}
 	return opened, nil
 }

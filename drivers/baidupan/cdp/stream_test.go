@@ -63,9 +63,12 @@ func TestOrdinaryDownload(t *testing.T) {
 				<table><tr class="wp-s-pan-table__body-row"><td><a class="wp-s-pan-list__file-name-title-text"> sample.zip </a>
 				<button id="file-download" class="wp-s-agile-tool-bar__h-action-button" title="下载">下载</button></td></tr></table>
 				<div class="wp-s-pan-table__body" style="height:10px;overflow:auto"><div style="height:100px"></div></div>
+				<div id="recycle-list" hidden><div class="nd-table__body" style="height:10px;overflow:auto"><div style="height:100px"></div></div></div>
 				<script>
 				window.locals={isLogin:1,uk:"19"};
 				const listBody = document.querySelector(".wp-s-pan-table__body");
+				const recycle = document.getElementById("recycle-list");
+				const recycleBody = recycle.firstElementChild;
 				const ordinary = document.getElementById("ordinary");
 				const dialog = ordinary.closest(".nd-download__guide-dialog");
 				const verify = document.getElementById("verify");
@@ -99,10 +102,25 @@ func TestOrdinaryDownload(t *testing.T) {
 					return fetch("/api/list?"+query).then(response=>response.json());
 				};
 				const firstPage = () => {
-					currentDir = new URLSearchParams(location.hash.split("?")[1]).get("path") || "/";
+					const isRecycle = location.hash === "#/recyclebin/list";
+					recycle.hidden = !isRecycle;
+					listBody.hidden = isRecycle;
 					pageNumber = 1;
+					if (isRecycle) {
+						recycleBody.scrollTop = 0;
+						recyclePage(1);
+						return;
+					}
+					currentDir = new URLSearchParams(location.hash.split("?")[1]).get("path") || "/";
 					listBody.scrollTop = 0;
 					list();
+				};
+				const recyclePage = number => fetch("/api/recycle/list/?num=100&web=1&page=" + number).then(response => response.json());
+				recycleBody.onscroll = () => {
+					if (pageNumber === 1 && recycleBody.scrollTop > 0) {
+						pageNumber = 2;
+						recyclePage(pageNumber);
+					}
 				};
 				addEventListener("hashchange",firstPage);
 				firstPage();
@@ -148,6 +166,27 @@ func TestOrdinaryDownload(t *testing.T) {
 			}
 			fmt.Fprintf(w, `{"errno":0,"list":[{"fs_id":%d,"server_filename":"sample.zip","path":%q,"isdir":0,"size":%d}]}`,
 				id, dir+"/sample.zip", len(data))
+		case recyclePath + "/":
+			page := r.URL.Query().Get("page")
+			if r.Method != http.MethodGet || r.URL.Query().Get("num") != "100" || r.URL.Query().Get("web") != "1" ||
+				(page != "1" && page != "2") {
+				http.Error(w, "unexpected recycle request", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			if page == "2" {
+				fmt.Fprintf(w, `{"errno":0,"list":[{"fs_id":%d,"path":"/deleted/sample.zip","isdir":0}]}`, id)
+				return
+			}
+			_, _ = io.WriteString(w, `{"errno":0,"list":[`)
+			for i := 1; i <= 100; i++ {
+				if i > 1 {
+					_, _ = io.WriteString(w, ",")
+				}
+				fmt.Fprintf(w, `{"fs_id":%d,"path":"/deleted/file-%d","isdir":0}`, i, i)
+			}
+			_, _ = io.WriteString(w, `]}`)
 		case "/api/download":
 			grants.Add(1)
 			if r.URL.Query().Get("fidlist") != "[9007199254740993]" || r.URL.Query().Get("type") != "dlink" {
@@ -194,6 +233,18 @@ func TestOrdinaryDownload(t *testing.T) {
 	if err != nil || account == "" {
 		t.Fatalf("account receipt invalid: %v", err)
 	}
+	if err := session.checkAccount(run, "different"); !errors.Is(err, baidupan.ErrWebsiteBindingMismatch) {
+		t.Fatalf("different account lost binding cause: %v", err)
+	}
+	if err := chromedp.Do(run, chromedp.Evaluate[chromedp.Void](`void (window.locals.isLogin = 0)`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Account(run); !errors.Is(err, baidupan.ErrWebsiteSignIn) {
+		t.Fatalf("signed-out page lost sign-in cause: %v", err)
+	}
+	if err := chromedp.Do(run, chromedp.Evaluate[chromedp.Void](`void (window.locals.isLogin = 1)`)); err != nil {
+		t.Fatal(err)
+	}
 	first, err := session.ReadPage(run, "/many", 1)
 	if err != nil || first.Directory != "/many" || first.Account != account || first.Number != 1 {
 		t.Fatalf("first native list receipt unavailable: %v", err)
@@ -208,9 +259,10 @@ func TestOrdinaryDownload(t *testing.T) {
 	}
 	native, err := baidupan.OpenWebsite(run, baidupan.WebsiteOptions{
 		Account: account, RootPath: "/",
-		ReadPage: session.ReadPage,
-		ReadFile: session.ReadOrdinary,
-		Release:  func() error { closeTab(); return nil },
+		ReadPage:      session.ReadPage,
+		ReadTrashPage: session.ReadTrashPage,
+		ReadFile:      session.ReadOrdinary,
+		Release:       func() error { closeTab(); return nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -222,6 +274,19 @@ func TestOrdinaryDownload(t *testing.T) {
 	defer storage.Close(run)
 	if _, err := storage.Install("/disk", native); err != nil {
 		t.Fatal(err)
+	}
+	trash, err := native.EnumerateTrash(run, core.NativePath("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trash.Close()
+	if batch, err := trash.Next(run, 1); len(batch) != 100 || err != nil || batch[0].Name != "file-1" ||
+		batch[0].Recycle == nil || batch[0].Recycle.OriginalPath != "/deleted/file-1" {
+		t.Fatalf("native recycle first page len=%d, %v", len(batch), err)
+	}
+	if batch, err := trash.Next(run, 1); len(batch) != 1 || err != io.EOF || batch[0].Name != "sample.zip" ||
+		batch[0].Recycle == nil || batch[0].Recycle.OriginalPath != "/deleted/sample.zip" {
+		t.Fatalf("native recycle last page %+v, %v", batch, err)
 	}
 	filePath := core.Path("/disk/many/sample.zip")
 	opened, err := storage.Open(run, "test", filePath, core.OpenOptions{})

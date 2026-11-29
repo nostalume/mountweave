@@ -14,19 +14,6 @@ import (
 	"github.com/nostalume/mountweave/drivers/internal/upload"
 )
 
-func uploadError(err error) error {
-	switch {
-	case errors.Is(err, upload.ErrCapacity), errors.Is(err, upload.ErrParts):
-		return core.Fail(core.CapacityExceeded, err)
-	case errors.Is(err, upload.ErrSize):
-		return core.Fail(core.InvalidRequest, err)
-	case errors.Is(err, upload.ErrRead):
-		return core.Fail(core.InvalidUpstreamResponse, err)
-	default:
-		return err
-	}
-}
-
 // Create uploads a known-length new file, without automatic rename/overwrite.
 // Native creation may expose an incomplete file. Failures after confirmed
 // creation retain that logical file; it is never deleted as path compensation.
@@ -78,13 +65,13 @@ func (d *Driver) uploadFile(ctx context.Context, parent, name string, input io.R
 	}
 	lease, err := d.buffer.Acquire(ctx, d.opts.PartSize, max(1, int(count)))
 	if err != nil {
-		return file, unchanged, uploadError(err)
+		return file, unchanged, upload.MultipartInputError(err)
 	}
 	defer lease.Release()
 	if n <= d.opts.PartSize {
 		data := lease.Buffer()[:int(n)]
 		if err := upload.ReadExact(ctx, input, data); err != nil {
-			return file, unchanged, uploadError(err)
+			return file, unchanged, upload.MultipartInputError(err)
 		}
 		input = bytes.NewReader(data)
 	}
@@ -147,7 +134,7 @@ func (d *Driver) uploadFile(ctx context.Context, parent, name string, input io.R
 		return d.sendPart(partCtx, target, data)
 	})
 	if err != nil {
-		return created, partial, uploadError(err)
+		return created, partial, upload.MultipartInputError(err)
 	}
 	var completed nativeFile
 	change, err = d.mutate(ctx, "/adrive/v1.0/openFile/complete", map[string]string{"drive_id": d.opts.DriveID, "file_id": created.ID, "upload_id": created.UploadID}, &completed)

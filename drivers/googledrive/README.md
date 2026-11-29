@@ -70,6 +70,19 @@ incomplete search fails rather than proving uniqueness or absence. Invalidated
 tokens fail the current enumeration; the caller can explicitly start a new
 List. Core owns public remainder, cursor authorization and page replay.
 
+## Shared drive recycle bin
+
+`Core.List` with a `core.Trash` query lists recycled entries at the root of a
+mounted shared drive. Mount the shared drive's top-level folder ID. The Driver
+checks every returned item against that drive and displays explicitly trashed
+entries, including the deletion time when Drive provides it. Contents of
+trashed folders are excluded when they only inherit the trash state. The original
+path is unknown. My Drive and shared-drive subfolders return
+`unsupported_operation` for recycle-bin queries.
+
+[Shared drive identity](https://developers.google.com/workspace/drive/api/reference/rest/v3/drives)
+· [File trash fields](https://developers.google.com/workspace/drive/api/reference/rest/v3/files)
+
 ## Body and explicit export
 
 Ordinary blob `Open` performs a direct authenticated GET to the fixed Drive API,

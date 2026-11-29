@@ -156,7 +156,8 @@ func (d *Driver) sendParts(ctx context.Context, source core.Replayable, name str
 		defer input.Close()
 		digest := md5.Sum(part)
 		fields := [][2]string{{"preuploadID", session.ID}, {"sliceNo", strconv.Itoa(index)}, {"sliceMD5", hex.EncodeToString(digest[:])}}
-		req, err := multipartRequest(call, target, fields, "slice", name, int64(len(part)), input)
+		size := int64(len(part))
+		req, err := upload.MultipartRequest(call, target, fields, "slice", name, input, &size)
 		if err != nil {
 			return core.Fail(core.InvalidRequest, err)
 		}

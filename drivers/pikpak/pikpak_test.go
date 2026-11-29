@@ -20,8 +20,11 @@ func (w wire) RoundTrip(r *http.Request) (*http.Response, error) { return w(r) }
 func TestPikPakThroughCore(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	device, err := NewDeviceID()
+	if err != nil || !ValidLocation("", device) {
+		t.Fatal("generated device identity cannot reopen", err)
+	}
 	const (
-		device   = "0123456789abcdef0123456789abcdef"
 		folderID = "folder:版+1"
 		fileID   = "file?version%2F1"
 		folder   = `{"id":"` + folderID + `","kind":"drive#folder","name":"Reports"}`
@@ -56,6 +59,9 @@ func TestPikPakThroughCore(t *testing.T) {
 				return reply(200, fmt.Sprintf(`{"id":%q,"user_id":"owner","web_content_link":%q}`, id, grant)), nil
 			}
 		case "/drive/v1/files":
+			if mode == "bound-file-only" {
+				return nil, errors.New("bound read re-enumerated the path")
+			}
 			if !q.Has("parent_id") || q.Get("filters") == "" {
 				return nil, errors.New("listing omitted its native filters")
 			}
@@ -67,6 +73,9 @@ func TestPikPakThroughCore(t *testing.T) {
 				case "":
 					return reply(200, fmt.Sprintf(`{"files":[],"next_page_token":%q}`, token)), nil
 				case token:
+					if mode == "duplicate-child" {
+						return reply(200, `{"files":[`+file+","+file+`]}`), nil
+					}
 					return reply(200, `{"files":[`+file+`]}`), nil
 				}
 			}
@@ -154,6 +163,61 @@ func TestPikPakThroughCore(t *testing.T) {
 	mode = "redirect-http"
 	if _, err := storage.Open(ctx, "user", name, core.OpenOptions{}); core.CodeOf(err) != core.InvalidUpstreamResponse || reads != 3 {
 		t.Fatal("unsafe HTTP redirect reached content", err)
+	}
+	mode = ""
+	scope, err := source.OpenDirectory(ctx, core.NativePath("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scope.Close()
+	if _, err := scope.OpenFile(ctx, "Test.zip"); core.CodeOf(err) != core.InvalidRequest {
+		t.Fatal("bound read accepted before enumeration", err)
+	}
+	if batch, err := scope.Next(ctx, 1); err != nil || len(batch) != 0 {
+		t.Fatal("bound scope lost the empty first page", batch, err)
+	}
+	batch, err := scope.Next(ctx, 1)
+	if err != io.EOF || len(batch) != 1 || batch[0].Name != "Test.zip" {
+		t.Fatal("bound scope lost the terminal page", batch, err)
+	}
+	*batch[0].Size = 10 // An exposed metadata pointer must not change the read.
+	mode = "bound-file-only"
+	opened, err := scope.OpenFile(ctx, "Test.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(opened.Body)
+	if err := errors.Join(err, opened.Body.Close(), scope.Close()); err != nil || string(data) != "abcdef" {
+		t.Fatal("bound original", string(data), err)
+	}
+	if _, err := scope.OpenFile(ctx, "Test.zip"); core.CodeOf(err) != core.InvalidRequest {
+		t.Fatal("closed bound scope accepted a read", err)
+	}
+	for _, tc := range []struct {
+		mode string
+		code core.Code
+	}{
+		{"duplicate-child", core.PathAmbiguous},
+		{"bound-budget", core.CapacityExceeded},
+	} {
+		mode = tc.mode
+		scope, err := source.OpenDirectory(ctx, core.NativePath("/"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.mode == "bound-budget" {
+			scope.(*directoryScope).left = 128
+		}
+		_, _ = scope.Next(ctx, 1)
+		if _, err := scope.Next(ctx, 1); core.CodeOf(err) != tc.code {
+			t.Fatal("bound scan missed a terminal failure", tc.mode, err)
+		}
+		if _, err := scope.OpenFile(ctx, "Test.zip"); core.CodeOf(err) != core.InvalidRequest {
+			t.Fatal("failed scope accepted a read", tc.mode, err)
+		}
+		if err := scope.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	mode = "retire"
 	done := make(chan error, 1)

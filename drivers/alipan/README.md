@@ -32,6 +32,10 @@ and ongoing refresh ownership. A rejected core.Install leaves the driver with th
 After installation, retirement closes the driver and waits for its credential
 writer. Clients and transports are borrowed and are never closed by the driver.
 
+Authorization.VerifyRoot checks an existing mount against a newly issued scan
+authorization before the host publishes it. It uses the access token with the
+official control endpoint. The host holds the saved grant and its write lease.
+
 ## Directory reads
 
 OpenDirectory supplies core.DirectoryScope with one bound parent ID. Complete
@@ -80,6 +84,7 @@ The Driver implements these existing optional capabilities:
 | DirectoryMaker | New directory with native name-conflict checking |
 | FileCreator | Known-length new file, when upload options are configured |
 | Remover | Files only |
+| DispositionRemover | Explicit single-file recycling with write authorization |
 | SubtreeRemover | Explicit RemoveTree subtree scope, native directory-ID deletion and completion query |
 | Relocator | Same-parent file/directory rename; same-name file move to another parent |
 | FilePublisher / scoped ChildRemover | Unsupported |

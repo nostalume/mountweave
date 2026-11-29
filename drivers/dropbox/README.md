@@ -138,6 +138,11 @@ case-only renames are unavailable.
 
 [Dropbox move API](https://www.dropbox.com/developers/documentation/http/documentation#files-move_v2)
 
+On a write-enabled mount, `Core.Remove` with `RemoveTrash` recycles one
+regular file by native ID and latest observed revision. Dropbox applies the
+revision check at submission and returns the removed file's metadata.
+Restore the file from Dropbox's Deleted files page.
+
 `Mkdir` remains unavailable. Dropbox folder creation takes a namespace-relative
 path. The endpoint cannot bind the request to the existing parent folder ID,
 which Dropbox mounts use to keep a selected subfolder stable.

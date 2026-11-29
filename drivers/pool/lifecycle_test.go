@@ -153,7 +153,14 @@ func TestPoolFileManagementAndMembershipLifecycle(t *testing.T) {
 	if _, err := c.Move(ctx, "user", core.Path("/pool/peer"), prepared.Address); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Remove(ctx, "user", core.Path("/pool/previous")); err != nil {
+	previous := core.Path("/pool/previous")
+	if change, err := c.Remove(ctx, "user", previous, core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemoveTrash}); core.CodeOf(err) != core.UnsupportedOperation || change.Effect != core.Unchanged {
+		t.Fatal(change, err)
+	}
+	if change, err := c.Remove(ctx, "user", previous, core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemovePermanent}); err != nil || change.Effect != core.Applied {
+		t.Fatal(change, err)
+	}
+	if _, err := c.Stat(ctx, "user", previous); core.CodeOf(err) != core.NotFound {
 		t.Fatal(err)
 	}
 	close(paused.release)
@@ -161,7 +168,7 @@ func TestPoolFileManagementAndMembershipLifecycle(t *testing.T) {
 		t.Fatal("commit condition was not rechecked", err)
 	}
 	stale := core.IfMatch(oldTag)
-	if change, err := c.Remove(ctx, "user", core.Path("/pool/docs/sub/movie"), core.RemoveOptions{Target: core.RemoveNonDirectory, When: stale}); core.CodeOf(err) != core.PreconditionFailed || change.Effect != core.Unchanged {
+	if change, err := c.Remove(ctx, "user", core.Path("/pool/docs/sub/movie"), core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemovePermanent, When: stale}); core.CodeOf(err) != core.PreconditionFailed || change.Effect != core.Unchanged {
 		t.Fatal(change, err)
 	}
 	if result, err := c.Move(ctx, "user", core.Path("/pool/docs/sub/movie"), core.Path("/pool/stale"), core.MoveOptions{Source: stale}); core.CodeOf(err) != core.PreconditionFailed || result.Source.Effect != core.Unchanged || result.Target.Effect != core.Unchanged {
@@ -267,7 +274,8 @@ func TestPoolFileManagementAndMembershipLifecycle(t *testing.T) {
 	if _, err := c.CopyTree(ctx, "user", core.Path("/pool/moved"), core.Path("/pool/duplicate"), tree); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.RemoveTree(ctx, "user", core.Path("/pool/duplicate"), tree); err != nil {
+	if got, err := c.RemoveTree(ctx, "user", core.Path("/pool/duplicate"), tree,
+		core.DirectoryRemoveOptions{Disposition: core.RemovePermanent}); err != nil || got.Change.Effect != core.Applied {
 		t.Fatal(err)
 	}
 	collectAll(t, d)

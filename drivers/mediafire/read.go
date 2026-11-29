@@ -29,11 +29,13 @@ type item struct {
 }
 
 type listing struct {
-	d      *Driver
-	parent string
-	chunk  int64
-	files  bool
-	done   bool
+	d        *Driver
+	parent   string
+	chunk    int64
+	files    bool
+	done     bool
+	trash    *BrowserSession
+	previous map[string]struct{}
 }
 
 func (s *listing) next(ctx context.Context) ([]item, error) {
@@ -81,24 +83,33 @@ func (s *listing) next(ctx context.Context) ([]item, error) {
 			return nil, core.Fail(core.UnrepresentableName, nil)
 		}
 	}
-	if page.More == "yes" {
+	err = s.advance(page.More == "yes")
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	return items, err
+}
+
+func (s *listing) advance(more bool) error {
+	if more {
 		if s.chunk == math.MaxInt64 {
-			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("MediaFire chunk number cannot advance"))
+			return core.Fail(core.InvalidUpstreamResponse, errors.New("MediaFire chunk number cannot advance"))
 		}
 		s.chunk++
-		return items, nil
+		return nil
 	}
+	s.previous = nil
 	if !s.files {
 		s.files, s.chunk = true, 1
-		return items, nil
+		return nil
 	}
 	s.done = true
-	return items, io.EOF
+	return io.EOF
 }
 
 func (d *Driver) listContent(ctx context.Context, request WebsiteListRequest) (receipt, error) {
 	if d.website != nil {
-		return d.listWebsite(ctx, request)
+		return d.listWebsite(ctx, request, nil)
 	}
 	return d.call(ctx, "folder/get_content", url.Values{
 		"folder_key": {request.FolderKey}, "content_type": {request.ContentType},
@@ -120,7 +131,7 @@ func (d *Driver) lookup(ctx context.Context, a core.NativeAddress) (item, error)
 	if a.Value() == "/" {
 		return current, nil
 	}
-	for _, name := range strings.Split(a.Value()[1:], "/") {
+	for name := range strings.SplitSeq(a.Value()[1:], "/") {
 		if current.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
@@ -135,8 +146,8 @@ func (d *Driver) lookup(ctx context.Context, a core.NativeAddress) (item, error)
 
 func (d *Driver) child(ctx context.Context, parent, name string) (item, error) {
 	scan := listing{d: d, parent: parent, chunk: 1}
-	found, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) (string, string) {
-		return string(f.meta.Kind) + ":" + f.key, f.meta.Name
+	found, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) ([2]string, string) {
+		return [2]string{string(f.meta.Kind), f.key}, f.meta.Name
 	})
 	if err == nil && !exists {
 		err = core.Fail(core.NotFound, nil)
@@ -184,6 +195,9 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	if n < 1 {
 		return nil, core.Fail(core.InvalidRequest, nil)
 	}
+	if i.scan.trash != nil {
+		return i.scan.nextTrash(ctx)
+	}
 	items, err := i.scan.next(ctx)
 	if err != nil && err != io.EOF {
 		return nil, err
@@ -197,6 +211,7 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 
 func (i *iterator) Close() error {
 	i.closed = true
+	i.scan.previous = nil
 	return nil
 }
 

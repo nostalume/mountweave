@@ -1,15 +1,12 @@
 package pan123
 
 import (
-	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
-	"mime/multipart"
-	"net/http"
 	"net/url"
 	"path"
 	"strconv"
@@ -21,8 +18,15 @@ import (
 	"github.com/nostalume/mountweave/drivers/internal/upload"
 )
 
-// The native single-request limit is documented as 1 GB.
-const singleUploadBytes int64 = 1_000_000_000
+// SingleUploadLimit is the native single-request limit in bytes.
+const SingleUploadLimit int64 = 1_000_000_000
+
+// UploadCredentialHosts reports the authenticated upload receiver for a
+// transport scoped to 123 Open uploads. Presigned slices use no account token.
+func UploadCredentialHosts() []string {
+	const host = "openapi-upload.123pan.com"
+	return []string{host, host + ":443"}
+}
 
 // Create sends a validated, bounded payload to the native exclusive upload.
 func (d *Driver) Create(ctx context.Context, address core.NativeAddress, input io.Reader, length *int64) (core.Change, error) {
@@ -81,7 +85,7 @@ func (d *Driver) Create(ctx context.Context, address core.NativeAddress, input i
 	digest := md5.Sum(data)
 	// Omitting duplicate preserves the documented no-duplicate name rule.
 	fields := [][2]string{{"parentFileID", parent}, {"filename", name}, {"etag", hex.EncodeToString(digest[:])}, {"size", strconv.FormatInt(size, 10)}}
-	req, err := multipartRequest(ctx, target, fields, "file", name, size, body)
+	req, err := upload.MultipartRequest(ctx, target, fields, "file", name, body, &size)
 	if err != nil {
 		return result, core.Fail(core.InvalidRequest, err)
 	}
@@ -131,35 +135,6 @@ type uploadReceipt struct {
 func (r uploadReceipt) confirmsFile() bool {
 	var id nativeID
 	return r.Completed != nil && *r.Completed && json.Unmarshal(r.ID, &id) == nil && id != "0"
-}
-
-func multipartRequest(ctx context.Context, target string, fields [][2]string, fieldName, name string, size int64, body io.ReadCloser) (*http.Request, error) {
-	var framing bytes.Buffer
-	form := multipart.NewWriter(&framing)
-	for _, field := range fields {
-		if err := form.WriteField(field[0], field[1]); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := form.CreateFormFile(fieldName, name); err != nil {
-		return nil, err
-	}
-	prefix := framing.Len()
-	if err := form.Close(); err != nil {
-		return nil, err
-	}
-	frame := framing.Bytes()
-	payload := struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(frame[:prefix]), body, bytes.NewReader(frame[prefix:])), body}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, payload)
-	if err != nil {
-		return nil, err
-	}
-	req.ContentLength = size + int64(len(frame))
-	req.Header.Set("Content-Type", form.FormDataContentType())
-	return req, nil
 }
 
 var _ core.FileCreator = (*Driver)(nil)

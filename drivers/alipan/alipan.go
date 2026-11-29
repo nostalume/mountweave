@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,18 @@ import (
 )
 
 const Endpoint = "https://openapi.alipan.com"
+
+// WriteScope grants write access to files on Aliyun Drive.
+const WriteScope = "file:all:write"
+
+// AuthorizationScopes selects the required scopes for the requested file access.
+func AuthorizationScopes(write bool) []string {
+	scopes := []string{"user:base", "file:all:read"}
+	if write {
+		scopes = append(scopes, WriteScope)
+	}
+	return scopes
+}
 
 // Options selects a drive and either a prepared RootID or a drive-relative
 // RootPath. New and Open validate settings before using runtime resources.
@@ -77,6 +90,7 @@ func (o Options) Validate() error {
 type Driver struct {
 	opts         Options
 	client       *http.Client
+	proof        *credential.Token
 	closed       atomic.Bool
 	mu           sync.Mutex
 	failedBodies []io.Closer
@@ -94,18 +108,18 @@ func New(opts Options) (*Driver, error) {
 	if opts.RootPath != "" {
 		return nil, core.Fail(core.InvalidRequest, errors.New("root path resolution requires Open with a context"))
 	}
-	return newDriver(opts)
+	return newDriver(opts, nil)
 }
 
-func newDriver(opts Options) (*Driver, error) {
+func newDriver(opts Options, proof *credential.Token) (*Driver, error) {
 	if opts.Endpoint == "" {
 		opts.Endpoint = Endpoint
 	}
-	if opts.Client == nil || opts.Credentials == nil {
+	if opts.Client == nil || opts.Credentials == nil && proof == nil {
 		return nil, errors.New("a client and credential owner are required")
 	}
-	d := &Driver{opts: opts, client: isolatedClient(opts.Client)}
-	if opts.PartSize != 0 {
+	d := &Driver{opts: opts, client: isolatedClient(opts.Client), proof: proof}
+	if proof == nil && opts.PartSize != 0 {
 		var err error
 		d.buffer, err = upload.New(opts.MaxBufferedBytes, opts.PartConcurrency)
 		if err != nil {
@@ -121,6 +135,10 @@ func newDriver(opts Options) (*Driver, error) {
 // with the caller.
 // Failed results refuse operations but retain any resources needing cleanup.
 func Open(ctx context.Context, opts Options) (*Driver, error) {
+	return openDriver(ctx, opts, nil)
+}
+
+func openDriver(ctx context.Context, opts Options, proof *credential.Token) (*Driver, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -131,11 +149,14 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 	if rootPath != "" {
 		opts.RootID, opts.RootPath = "root", ""
 	}
-	d, err := newDriver(opts)
+	d, err := newDriver(opts, proof)
 	if err != nil || rootPath == "" {
 		return d, err
 	}
-	root, err := d.resolveFolder(ctx, rootPath)
+	root, err := d.resolve(ctx, rootPath)
+	if err == nil && root.Type != "folder" {
+		err = core.Fail(core.NotDirectory, nil)
+	}
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -146,9 +167,35 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 	d.opts.RootID = root.ID
 	return d, nil
 }
+
+// VerifyRoot proves that the newly authorized account can list the selected
+// root. It uses the issued access token once per native request and borrows an
+// optional HTTP client. The caller retains the authorization and owns storage.
+func (a Authorization) VerifyRoot(ctx context.Context, opts Options) error {
+	if !a.Drives.HasDrive(opts.DriveID) || opts.PartSize > 0 && !slices.Contains(a.Scopes, WriteScope) {
+		return ErrAuthorizationScope
+	}
+	if opts.Endpoint != "" && opts.Endpoint != Endpoint {
+		return core.Fail(core.InvalidRequest, errors.New("authorization verification requires the official API origin"))
+	}
+	if opts.Client == nil {
+		opts.Client = &http.Client{}
+	}
+	opts.Credentials = nil
+	proof := credential.Token{Access: a.Token.Access, ExpiresAt: a.Token.ExpiresAt}
+	driver, err := openDriver(ctx, opts, &proof)
+	if driver == nil {
+		return err
+	}
+	if err == nil {
+		_, _, err = driver.page(ctx, driver.opts.RootID, "", 1)
+	}
+	return errors.Join(err, driver.Close())
+}
+
 func isolatedClient(client *http.Client) *http.Client {
-	isolated := httpcontent.IsolatedClient(client)
-	return &isolated
+	copy := httpcontent.IsolatedClient(client)
+	return &copy
 }
 func validEndpoint(endpoint string) error {
 	u, err := url.Parse(endpoint)
@@ -162,7 +209,7 @@ func (d *Driver) Close() error {
 	var err error
 	if d.website != nil {
 		err = d.website.Release()
-	} else {
+	} else if d.opts.Credentials != nil {
 		err = d.opts.Credentials.Close()
 	}
 	d.mu.Lock()
@@ -310,14 +357,6 @@ func (d *Driver) resolve(ctx context.Context, p string) (nativeFile, error) {
 	}
 	return current, nil
 }
-func (d *Driver) resolveFolder(ctx context.Context, p string) (nativeFile, error) {
-	f, err := d.resolve(ctx, p)
-	if err == nil && f.Type != "folder" {
-		err = core.Fail(core.NotDirectory, nil)
-	}
-	return f, err
-}
-
 func (d *Driver) child(ctx context.Context, parent, name string) (nativeFile, bool, error) {
 	scan := iterator{driver: d, parent: parent}
 	return childscan.Unique(ctx, name, func(ctx context.Context) ([]nativeFile, error) {
@@ -372,9 +411,12 @@ func (d *Driver) Enumerate(ctx context.Context, pAddress core.NativeQuery) (core
 	}
 	p := pAddress.Address().Value()
 
-	f, err := d.resolveFolder(ctx, p)
+	f, err := d.resolve(ctx, p)
 	if err != nil {
 		return nil, err
+	}
+	if f.Type != "folder" {
+		return nil, core.Fail(core.NotDirectory, nil)
 	}
 	return &iterator{driver: d, parent: f.ID}, nil
 }
@@ -509,12 +551,23 @@ func (d *Driver) call(ctx context.Context, route string, input, out any, replay 
 	if err != nil {
 		return core.Unchanged, err
 	}
-	access, err := d.opts.Credentials.Access(ctx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	var access string
+	if d.proof != nil {
+		if err := ctx.Err(); err != nil {
 			return core.Unchanged, err
 		}
-		return core.Unchanged, core.Fail(core.UpstreamAccessDenied, err)
+		if d.proof.Access == "" || !time.Now().Before(d.proof.ExpiresAt) {
+			return core.Unchanged, core.Fail(core.UpstreamAccessDenied, nil)
+		}
+		access = d.proof.Access
+	} else {
+		access, err = d.opts.Credentials.Access(ctx)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return core.Unchanged, err
+			}
+			return core.Unchanged, core.Fail(core.UpstreamAccessDenied, err)
+		}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(d.opts.Endpoint, "/")+route, bytes.NewReader(payload))
@@ -549,6 +602,9 @@ func (d *Driver) call(ctx context.Context, route string, input, out any, replay 
 			return effect, errors.Join(statusError(response.StatusCode, failure.Code, decodeErr), closeErr)
 		}
 		if attempt == 0 && (failure.Code == "AccessTokenExpired" || failure.Code == "AccessTokenInvalid") {
+			if d.proof != nil {
+				return effect, core.Fail(core.UpstreamAccessDenied, errors.Join(decodeErr, ctx.Err()))
+			}
 			access, err = d.opts.Credentials.Reject(ctx, access)
 			if err != nil {
 				return core.Unchanged, core.Fail(core.UpstreamAccessDenied, err)

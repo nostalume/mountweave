@@ -139,7 +139,11 @@ func (d *Driver) Enumerate(ctx context.Context, query core.NativeQuery) (core.It
 	if query.Delimiter() != "" || query.StartAfter() != "" {
 		return nil, core.Fail(core.UnsupportedOperation, nil)
 	}
-	f, err := d.resolve(ctx, query.Address())
+	return d.directory(ctx, query.Address())
+}
+
+func (d *Driver) directory(ctx context.Context, address core.NativeAddress) (*iterator, error) {
+	f, err := d.resolve(ctx, address)
 	if err != nil {
 		return nil, err
 	}
@@ -150,35 +154,41 @@ func (d *Driver) Enumerate(ctx context.Context, query core.NativeQuery) (core.It
 	return &iterator{scan: listing{driver: d, parent: f.ID}, life: life, cancel: cancel}, nil
 }
 
+type fileRef struct {
+	id, owner string
+	size      int64
+}
+
+func (f nativeItem) fileRef() fileRef {
+	return fileRef{id: f.ID, owner: f.Owner, size: *f.meta.Size}
+}
+
 type iterator struct {
 	mu     sync.Mutex
 	scan   listing
 	life   context.Context
 	cancel context.CancelFunc
+	files  map[string]fileRef
+	left   int64
 }
 
-func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
+func (i *iterator) Next(ctx context.Context, n int) (_ []core.Metadata, err error) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.life.Err() != nil {
-		return nil, io.ErrClosedPipe
-	}
-	if n < 1 {
-		return nil, core.Fail(core.InvalidRequest, nil)
-	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(i.life, cancel)
-	defer cancel()
-	defer stop()
-	items, err := i.scan.next(call)
-	if cause := call.Err(); cause != nil {
-		if err == io.EOF {
-			err = nil
+	defer func() {
+		if i.files != nil && err != nil && err != io.EOF {
+			i.cancel()
+			i.files, i.scan.seen = nil, nil
 		}
-		return nil, errors.Join(cause, err)
-	}
+		i.mu.Unlock()
+	}()
+	items, err := childscan.ReadPage(ctx, i.life, n, i.scan.next)
 	if err != nil && err != io.EOF {
 		return nil, err
+	}
+	if i.files != nil {
+		if retainErr := i.retain(items, err != io.EOF); retainErr != nil {
+			return nil, retainErr
+		}
 	}
 	result := make([]core.Metadata, len(items))
 	for k, item := range items {
@@ -187,13 +197,69 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	return result, err
 }
 
+// Charge fixed record overhead as well as retained text against the control
+// response budget. Nonterminal empty pages still retain a page token.
+func (i *iterator) retain(items []nativeItem, more bool) error {
+	if more {
+		i.left -= int64(len(i.scan.token)) + 64
+	}
+	for _, item := range items {
+		if _, exists := i.files[item.Name]; exists {
+			return core.Fail(core.PathAmbiguous, nil)
+		}
+		var ref fileRef
+		if item.meta.Kind == core.File {
+			ref = item.fileRef()
+		}
+		i.left -= int64(len(item.Name)) + int64(len(ref.id)) + int64(len(ref.owner)) + 64
+		if i.left < 0 {
+			break
+		}
+		i.files[item.Name] = ref
+	}
+	if i.left < 0 {
+		return core.Fail(core.CapacityExceeded, nil)
+	}
+	return nil
+}
+
 func (i *iterator) Close() error {
 	i.cancel()
 	i.mu.Lock()
-	i.scan.seen = nil
+	i.files, i.scan.seen = nil, nil
 	i.mu.Unlock()
 	return nil
 }
+
+type directoryScope struct{ *iterator }
+
+func (d *Driver) OpenDirectory(ctx context.Context, address core.NativeAddress) (core.DirectoryScope, error) {
+	i, err := d.directory(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	i.files, i.left = make(map[string]fileRef), d.limit
+	return &directoryScope{i}, nil
+}
+
+func (s *directoryScope) OpenFile(ctx context.Context, name string) (core.Opened, error) {
+	s.mu.Lock()
+	ref, found := s.files[name]
+	ready := s.life.Err() == nil && s.scan.done
+	s.mu.Unlock()
+	if !ready || !core.ValidName(name) {
+		return core.Opened{}, core.Fail(core.InvalidRequest, nil)
+	}
+	if !found {
+		return core.Opened{}, core.Fail(core.NotFound, nil)
+	}
+	if ref.id == "" {
+		return core.Opened{}, core.Fail(core.NotFile, nil)
+	}
+	return s.scan.driver.openFile(ctx, name, ref, nil)
+}
+
+var _ core.DirectoryReader = (*Driver)(nil)
 
 func (d *Driver) Open(ctx context.Context, address core.NativeAddress, options core.OpenOptions) (core.Opened, error) {
 	if err := options.Validate(); err != nil {
@@ -209,24 +275,29 @@ func (d *Driver) Open(ctx context.Context, address core.NativeAddress, options c
 	if f.meta.Kind != core.File {
 		return core.Opened{}, core.Fail(core.NotFile, nil)
 	}
+	return d.openFile(ctx, f.Name, f.fileRef(), options.Range)
+}
+
+func (d *Driver) openFile(ctx context.Context, name string, f fileRef, wanted *core.Range) (core.Opened, error) {
 	var grant struct {
 		ID, Kind string
 		Owner    string          `json:"user_id"`
 		Size     json.RawMessage `json:"size"`
 		URL      string          `json:"web_content_link"`
 	}
-	if err := d.getJSON(ctx, fileURL(f.ID, "FETCH"), &grant); err != nil {
+	if err := d.getJSON(ctx, fileURL(f.id, "FETCH"), &grant); err != nil {
 		return core.Opened{}, err
 	}
-	if grant.ID != "" && grant.ID != f.ID || grant.Kind != "" && grant.Kind != f.Kind ||
-		grant.Owner != "" && f.Owner != "" && grant.Owner != f.Owner {
+	if grant.ID != "" && grant.ID != f.id || grant.Kind != "" && grant.Kind != "drive#file" ||
+		grant.Owner != "" && f.owner != "" && grant.Owner != f.owner {
 		return core.Opened{}, core.Fail(core.InvalidUpstreamResponse, errors.New("PikPak grant refers to a different file"))
 	}
 	if grant.URL == "" {
 		return core.Opened{}, core.Fail(core.UpstreamAccessDenied, errors.New("PikPak did not issue an original download"))
 	}
-	size := *f.meta.Size
+	size := f.size
 	if len(grant.Size) > 0 && string(grant.Size) != "null" {
+		var err error
 		size, err = fileSize(grant.Size)
 		if err != nil {
 			return core.Opened{}, err
@@ -238,8 +309,8 @@ func (d *Driver) Open(ctx context.Context, address core.NativeAddress, options c
 		return core.Opened{}, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid PikPak download address"))
 	}
 	req.Header.Set("Accept-Encoding", "identity")
-	if options.Range != nil {
-		req.Header.Set("Range", httpcontent.Header(options.Range))
+	if wanted != nil {
+		req.Header.Set("Range", httpcontent.Header(wanted))
 	}
 	res, err := d.content.Do(req)
 	if err != nil {
@@ -250,7 +321,7 @@ func (d *Driver) Open(ctx context.Context, address core.NativeAddress, options c
 	}
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		return d.cleanup.OpenSizedBody(res, options.Range, f.Name, size)
+		return d.cleanup.OpenSizedBody(res, wanted, name, size)
 	default:
 		return core.Opened{}, errors.Join(responseError(res.StatusCode), d.cleanup.CloseBody(res.Body))
 	}

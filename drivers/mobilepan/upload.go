@@ -94,7 +94,7 @@ func (d *Driver) Create(ctx context.Context, at core.NativeAddress, input io.Rea
 	uncertain := core.Change{Effect: core.Unknown}
 	var grant websiteUploadGrant
 	if err := d.call(ctx, "upload-grant", fields, &grant); err != nil {
-		return uncertain, err
+		return websiteMutationFailure(err)
 	}
 	if !websiteUploadID(grant.ID) || grant.ID == parent.id || grant.Name != "" && grant.Name != name || grant.Parent != "" && grant.Parent != parent.id {
 		return uncertain, invalidWebsiteUpload()

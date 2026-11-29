@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/drivers/internal/childscan"
 )
 
 const (
@@ -258,16 +259,10 @@ func (item ucListItem) file(parent ucFile) (ucFile, error) {
 	if !core.ValidName(item.Name) {
 		return ucFile{}, core.Fail(core.UnrepresentableName, nil)
 	}
-	file := ucFile{id: item.ID, parent: parent.id, route: parent.route, meta: core.Metadata{Name: item.Name}}
+	file := ucFile{id: item.ID, parent: parent.id, meta: core.Metadata{Name: item.Name}}
 	switch *item.Kind {
 	case 0:
 		file.meta.Kind = core.Directory
-		if strings.Contains(file.id, "-") {
-			file.route = ""
-		}
-		if file.route != "" {
-			file.route += "/" + file.id + "-" + ucRouteName.Replace(file.meta.Name)
-		}
 	case 1:
 		if item.Size == nil || *item.Size < 0 {
 			return ucFile{}, core.Fail(core.InvalidUpstreamResponse, nil)
@@ -295,36 +290,33 @@ func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (ucFil
 		return found, nil
 	}
 	pages := 0
-	for _, name := range strings.Split(p[1:], "/") {
+	for name := range strings.SplitSeq(p[1:], "/") {
 		if found.meta.Kind != core.Directory {
 			return ucFile{}, core.Fail(core.NotDirectory, nil)
 		}
 		list := ucListing{driver: d, parent: found}
-		found = ucFile{}
-		for {
-			if pages >= ucPageBudget {
-				return ucFile{}, core.Fail(core.ResolutionBudgetExceeded, nil)
+		child, exists, err := childscan.Unique(ctx, name, func(ctx context.Context) ([]ucFile, error) {
+			if pages == ucPageBudget {
+				return nil, core.Fail(core.ResolutionBudgetExceeded, nil)
 			}
 			pages++
-			files, err := list.next(ctx)
-			if err != nil && err != io.EOF {
-				return ucFile{}, err
-			}
-			for _, file := range files {
-				if file.meta.Name == name {
-					if found.id != "" {
-						return ucFile{}, core.Fail(core.PathAmbiguous, nil)
-					}
-					found = file
-				}
-			}
-			if err == io.EOF {
-				break
-			}
+			return list.next(ctx)
+		}, func(file ucFile) (string, string) { return file.id, file.meta.Name })
+		if err != nil {
+			return ucFile{}, err
 		}
-		if found.id == "" {
+		if !exists {
 			return ucFile{}, core.Fail(core.NotFound, nil)
 		}
+		child.route = found.route
+		if child.route != "" && child.meta.Kind == core.Directory {
+			if strings.Contains(child.id, "-") {
+				child.route = ""
+			} else {
+				child.route += "/" + child.id + "-" + ucRouteName.Replace(child.meta.Name)
+			}
+		}
+		found = child
 	}
 	return found, nil
 }

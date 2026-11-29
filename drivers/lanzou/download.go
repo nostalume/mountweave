@@ -20,16 +20,15 @@ type Download = func(context.Context, *url.URL, *core.Range) (core.Opened, error
 
 const lanZouShareInfo = `async fid => {
 	if (!/^[1-9][0-9]{0,18}$/.test(fid)) return "{}";
-	const frame=Array.from(window.frames).find(w=>{
-		try { return w.location.origin===location.origin && typeof w.folder==="function"; } catch { return false; }
-	});
+	` + lanZouManager + lanZouJSON + `
+	const frame = manager();
 	if (!frame) return "{}";
 	try {
 		const res=await frame.fetch("/doupload.php",{method:"POST",body:new URLSearchParams({task:"22",file_id:fid}),
 			credentials:"same-origin",headers:{"Accept":"application/json","X-Requested-With":"XMLHttpRequest"},
 			redirect:"error",signal:AbortSignal.timeout(6500)});
 		if (!res.ok) return JSON.stringify({code:String(res.status)});
-		const body=await res.json();
+		const {data: body} = await readJSON(res, 65536);
 		const info=body?.info;
 		return JSON.stringify({code:String(body?.zt??""), origin:info?.is_newd,id:info?.f_id,
 			password:String(info?.onof)==="1"?info?.pwd:""});

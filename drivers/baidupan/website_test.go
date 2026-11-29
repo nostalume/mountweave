@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,9 +64,14 @@ func TestWebsiteDirectoryBindingAndPaging(t *testing.T) {
 	}
 	options := WebsiteOptions{Account: "fixture-account", RootPath: "/Archive", RootID: "9007199254740993",
 		ReadPage: read, Release: func() error { closes++; return nil }}
+	options.ReadTrashPage = func(context.Context, int) (WebsitePage, error) {
+		t.Fatal("a narrowed directory requested the account-wide recycle bin")
+		return WebsitePage{}, nil
+	}
 	wrong := options
 	wrong.RootID = "9007199254740992"
-	if d, err := OpenWebsite(ctx, wrong); d != nil || core.CodeOf(err) != core.UpstreamAccessDenied || closes != 0 {
+	if d, err := OpenWebsite(ctx, wrong); d != nil || core.CodeOf(err) != core.UpstreamAccessDenied ||
+		!errors.Is(err, ErrWebsiteBindingMismatch) || closes != 0 {
 		t.Fatalf("wrong root open = %v, releases = %d", err, closes)
 	}
 	driver, err := OpenWebsite(ctx, options)
@@ -72,6 +79,9 @@ func TestWebsiteDirectoryBindingAndPaging(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer driver.Close()
+	if _, err := driver.EnumerateTrash(ctx, core.NativePath("/")); core.CodeOf(err) != core.UnsupportedOperation {
+		t.Fatalf("narrowed root admitted the personal recycle bin: %v", err)
+	}
 	c, err := core.New(core.Options{Authorize: func(context.Context, core.Principal, core.Action, core.Address) error { return nil }})
 	if err != nil {
 		t.Fatal(err)
@@ -94,8 +104,12 @@ func TestWebsiteDirectoryBindingAndPaging(t *testing.T) {
 		t.Fatalf("final Core page: %+v, %v", last, err)
 	}
 	rewrite = func(p *WebsitePage) { p.Account = "changed" }
-	if _, err := driver.Stat(ctx, core.NativePath("/")); core.CodeOf(err) != core.UpstreamAccessDenied {
+	if _, err := driver.Stat(ctx, core.NativePath("/")); !errors.Is(err, ErrWebsiteBindingMismatch) {
 		t.Fatalf("root stat with a changed account: %v", err)
+	}
+	rewrite = func(p *WebsitePage) { p.Body = json.RawMessage(`{"errno":-6}`) }
+	if _, err := driver.Stat(ctx, core.NativePath("/")); !errors.Is(err, ErrWebsiteSignIn) {
+		t.Fatalf("root stat with an expired sign-in: %v", err)
 	}
 	for _, tc := range []struct {
 		change func(*WebsitePage)
@@ -154,6 +168,94 @@ func TestWebsiteDirectoryBindingAndPaging(t *testing.T) {
 	}
 	if err := driver.Close(); err != nil || closes != 1 {
 		t.Fatalf("second close release count=%d, error=%v", closes, err)
+	}
+}
+
+func TestWebsiteRecycleReceipt(t *testing.T) {
+	const first = `{"fs_id":9007199254740993,"path":"/old/file","isdir":0,"server_mtime":1700000000}`
+	ctx := t.Context()
+	receipt := WebsitePage{Account: "fixture-account", Number: 1}
+	driver, err := OpenWebsite(ctx, WebsiteOptions{
+		Account: receipt.Account, RootPath: "/", RootID: "0",
+		ReadPage: func(context.Context, string, int) (WebsitePage, error) {
+			return WebsitePage{Account: receipt.Account, Directory: "/", Number: 1, Body: []byte(`{"errno":0,"list":[]}`)}, nil
+		},
+		ReadTrashPage: func(context.Context, int) (WebsitePage, error) { return receipt, nil },
+		Release:       func() error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer driver.Close()
+	if _, err := driver.EnumerateTrash(ctx, core.NativePath("/child")); core.CodeOf(err) != core.UnsupportedOperation {
+		t.Fatalf("child admitted the personal recycle bin: %v", err)
+	}
+	receipt.Directory = "/"
+	receipt.Body = []byte(`{"errno":0,"list":[` + first + `]}`)
+	ordinary, err := driver.EnumerateTrash(ctx, core.NativePath("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := ordinary.Next(ctx, 1)
+	_ = ordinary.Close()
+	if core.CodeOf(err) != core.InvalidUpstreamResponse || len(batch) != 0 {
+		t.Fatalf("ordinary directory receipt admitted as trash: %v", err)
+	}
+	receipt.Directory = ""
+	for _, tc := range []struct {
+		name, rows string
+		code       core.Code
+	}{
+		{"same path, distinct native identities", first + `,{"fs_id":9007199254740992,"path":"/old/file","isdir":0}`, ""},
+		{"same native identity", first + "," + first, core.InvalidUpstreamResponse},
+		{"identity and path on different rows", `{"fs_id":10,"isdir":0},{"isdir":0,"path":"/old/file"}`, core.InvalidUpstreamResponse},
+		{"noncanonical original path", `{"fs_id":1,"path":"/old/../file","isdir":0}`, core.InvalidUpstreamResponse},
+		{"invalid deletion time", `{"fs_id":1,"path":"/old/file","isdir":0,"server_mtime":253402300800}`, core.InvalidUpstreamResponse},
+	} {
+		receipt.Body = []byte(`{"errno":0,"list":[` + tc.rows + `]}`)
+		iter, err := driver.EnumerateTrash(ctx, core.NativePath("/"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch, err := iter.Next(ctx, 1)
+		_ = iter.Close()
+		if tc.code != "" && (core.CodeOf(err) != tc.code || len(batch) != 0) {
+			t.Fatalf("%s: %+v, %v", tc.name, batch, err)
+		}
+		if tc.code == "" {
+			if err != io.EOF || len(batch) != 2 {
+				t.Fatalf("distinct recycled items lost: %+v, %v", batch, err)
+			}
+			for _, item := range batch {
+				if item.Name != "file" || item.Recycle == nil || item.Recycle.OriginalPath != "/old/file" {
+					t.Fatalf("recycled item lost its original path: %+v", item)
+				}
+			}
+			deleted := batch[0].Recycle.DeletedAt
+			if deleted == nil || *deleted != time.Unix(1700000000, 0).UTC() || batch[1].Recycle.DeletedAt != nil {
+				t.Fatalf("unexpected recycle deletion times: %v, %v", deleted, batch[1].Recycle.DeletedAt)
+			}
+		}
+	}
+	var rows [websitePageSize]string
+	for i := range rows {
+		rows[i] = fmt.Sprintf(`{"fs_id":%d,"path":"/old/file","isdir":0}`, i+1)
+	}
+	encode := func() []byte { return []byte(`{"errno":0,"list":[` + strings.Join(rows[:], ",") + `]}`) }
+	receipt.Body = encode()
+	iter, err := driver.EnumerateTrash(ctx, core.NativePath("/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer iter.Close()
+	if batch, err := iter.Next(ctx, 1); len(batch) != websitePageSize || err != nil {
+		t.Fatalf("full recycle first page len=%d, %v", len(batch), err)
+	}
+	slices.Reverse(rows[:])
+	receipt.Number++
+	receipt.Body = encode()
+	if batch, err := iter.Next(ctx, 1); core.CodeOf(err) != core.InvalidUpstreamResponse || len(batch) != 0 {
+		t.Fatalf("reordered repeated page passed: len=%d, %v", len(batch), err)
 	}
 }
 

@@ -15,6 +15,14 @@ import (
 	"github.com/nostalume/mountweave/drivers/internal/httpcontent"
 )
 
+const (
+	websiteOrigin = "https://app.mediafire.com"
+	// WebsiteLoginURL opens the official website for sign-in.
+	WebsiteLoginURL = websiteOrigin + "/"
+	// WebsiteURL opens the signed-in file listing.
+	WebsiteURL = websiteOrigin + "/folder/myfiles"
+)
+
 // BrowserCall evaluates a bounded first-party operation in the browser's
 // authenticated MediaFire file page. The browser retains its credentials.
 type BrowserCall func(context.Context, string, json.RawMessage) (json.RawMessage, error)
@@ -31,13 +39,7 @@ type BrowserSession struct {
 }
 
 func NewBrowserSession(call BrowserCall, content *http.Client, landing BrowserLanding) *BrowserSession {
-	s := &BrowserSession{call: call, landing: landing}
-	if content != nil {
-		s.content = *content
-	}
-	s.content.Jar = nil
-	s.content.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return s
+	return &BrowserSession{call: call, landing: landing, content: httpcontent.IsolatedClient(content)}
 }
 
 type browserRequest struct {
@@ -156,7 +158,7 @@ const browserSessionCall = `(async input => {
 	const reply = value => JSON.stringify(value);
 	const slot = Symbol.for("mweave.mediafire.website");
 	const web = "https://www.mediafire.com";
-	if (location.origin !== "https://app.mediafire.com" && location.origin !== web) return reply({error:"origin"});
+	if (location.origin !== "` + websiteOrigin + `" && location.origin !== web) return reply({error:"origin"});
 	const budget = 4 << 20;
 	const read = async response => {
 		const body = await response.text();
@@ -317,6 +319,27 @@ const browserSessionCall = `(async input => {
 			return reply({status:200,account,body:{key:action==="upload/resumable"?upload?.key:geometry.upload_key,
 				unitBytes:Number(geometry.unit_size),units:Number(geometry.number_of_units),
 				bitmap:geometry.bitmap.words.map(Number),ready:geometry.all_units_ready==="yes"}});
+		}
+		if (input.Operation === "list-trash") {
+			if (input.Account !== account) return reply({mismatch:true});
+			const q = input.List, kind = q.ContentType;
+			if (kind !== "folders" && kind !== "files" || !Number.isSafeInteger(q.Chunk) || q.Chunk < 1)
+				return reply({error:"request"});
+			const args = new URLSearchParams({session_token:state.token,response_format:"json",content_type:kind});
+			if (q.Chunk > 1) args.set("chunk", String(q.Chunk));
+			const response = await send("/api/1.5/device/get_trash.php", args, "omit", AbortSignal.timeout(8000));
+			if (response.status === 401) { delete globalThis[slot]; return reply({sign_in:true}); }
+			if (!response.ok) return reply({status:response.status});
+			const body = await read(response);
+			if (body === null) return reply({error:"budget"});
+			const native = body?.response;
+			const page = {action:native?.action,result:native?.result,error:native?.error,trash_content:{
+				content_type:native?.content_type,chunk_number:native?.chunk_number,chunk_size:native?.chunk_size,
+				count:kind === "folders" ? native?.folder_count : native?.file_count,
+				folders:native?.folders?.map(f=>({folderkey:f.folderkey,name:f.name,delete_date:f.delete_date})),
+				files:native?.files?.map(f=>({quickkey:f.quickkey,filename:f.filename,size:f.size,delete_date:f.delete_date}))
+			}};
+			return reply({account,status:200,body:{response:page}});
 		}
 		if (input.Operation === "list") {
 			const q = input.List;

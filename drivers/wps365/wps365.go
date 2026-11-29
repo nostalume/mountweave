@@ -53,14 +53,9 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	if o.MaxResponseBytes == 0 {
 		o.MaxResponseBytes = 4 << 20
 	}
-	d := &Driver{drive: o.DriveID, root: o.RootID, api: *o.Client, limit: o.MaxResponseBytes,
+	d := &Driver{drive: o.DriveID, root: o.RootID, limit: o.MaxResponseBytes,
+		api: httpcontent.IsolatedClient(o.Client), content: httpcontent.IsolatedClient(o.ContentClient),
 		allowMkdir: o.AllowMkdir, allowRemove: o.AllowRemove}
-	if o.ContentClient != nil {
-		d.content = *o.ContentClient
-	}
-	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	d.api.Jar, d.content.Jar = nil, nil
-	d.api.CheckRedirect, d.content.CheckRedirect = noRedirect, noRedirect
 	if err := d.checkRoot(ctx); err != nil {
 		d.closed.Store(true)
 		return d, err

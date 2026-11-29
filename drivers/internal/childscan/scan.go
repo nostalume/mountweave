@@ -13,8 +13,8 @@ import (
 // Unique retains one candidate until native enumeration proves it unique.
 // Only literal io.EOF confirms a complete scan and may accompany final entries.
 // The caller owns page progress, validation, budgets and response cleanup.
-func Unique[T any](ctx context.Context, name string, next func(context.Context) ([]T, error), identify func(T) (id, name string)) (found T, exists bool, err error) {
-	var foundID string
+func Unique[T any, ID comparable](ctx context.Context, name string, next func(context.Context) ([]T, error), identify func(T) (ID, string)) (found T, exists bool, err error) {
+	var foundID ID
 	for {
 		if err := ctx.Err(); err != nil {
 			return found, exists, err
@@ -40,6 +40,54 @@ func Unique[T any](ctx context.Context, name string, next func(context.Context) 
 			return found, exists, ctx.Err()
 		}
 	}
+}
+
+// ReadPage scopes one native page request to the caller and iterator lifetime.
+// The iterator serializes calls and owns its native continuation and cleanup.
+func ReadPage[T any](ctx, life context.Context, n int, next func(context.Context) ([]T, error)) ([]T, error) {
+	if life.Err() != nil {
+		return nil, io.ErrClosedPipe
+	}
+	if n < 1 {
+		return nil, core.Fail(core.InvalidRequest, nil)
+	}
+	call, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(life, cancel)
+	defer cancel()
+	defer stop()
+	items, err := next(call)
+	if cause := call.Err(); cause != nil {
+		if err == io.EOF {
+			err = nil
+		}
+		return nil, errors.Join(cause, err)
+	}
+	return items, err
+}
+
+// PageTokens tracks native progress within one listing. An empty token ends it
+// and releases its history. A repeated token leaves progress unchanged.
+type PageTokens struct {
+	Current string
+	seen    map[string]struct{}
+}
+
+func (p *PageTokens) Advance(next string) bool {
+	if next == "" {
+		*p = PageTokens{}
+		return true
+	}
+	if _, seen := p.seen[next]; seen || next == p.Current {
+		return false
+	}
+	if p.Current != "" {
+		if p.seen == nil {
+			p.seen = make(map[string]struct{})
+		}
+		p.seen[p.Current] = struct{}{}
+	}
+	p.Current = next
+	return true
 }
 
 // Items transfers an already-read list to an iterator. Next returns slices of

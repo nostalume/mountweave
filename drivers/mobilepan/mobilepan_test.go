@@ -114,7 +114,7 @@ func TestWebsiteRename(t *testing.T) {
 func TestWebsiteMoveInto(t *testing.T) {
 	account := strings.Repeat("a", 64)
 	for _, test := range []struct {
-		name                                          string
+		name, rejection                               string
 		unboundTask, reboundParent, duplicate, cancel bool
 	}{
 		{name: "renamed on a later page"},
@@ -122,6 +122,10 @@ func TestWebsiteMoveInto(t *testing.T) {
 		{name: "replaced destination", reboundParent: true},
 		{name: "ambiguous name", duplicate: true},
 		{name: "cancelled after dispatch", cancel: true},
+		{name: "account changed before dispatch", rejection: "before"},
+		{name: "account changed after dispatch", rejection: "after"},
+		{name: "account changed before polling", rejection: "poll"},
+		{name: "server denied the request", rejection: "denied"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -164,9 +168,18 @@ func TestWebsiteMoveInto(t *testing.T) {
 						}
 					}
 				case "batchMove":
-					submits++
 					if len(request.Data.FileIDs) != 1 || request.Data.FileIDs[0] != "selected" || request.Data.ToParentFileID != "destination" {
 						t.Fatal("move did not bind the selected file and folder")
+					}
+					if test.rejection == "before" {
+						return json.RawMessage(`{"account_mismatch":true,"before_dispatch":true}`), nil
+					}
+					submits++
+					if test.rejection == "after" {
+						return json.RawMessage(`{"account_mismatch":true}`), nil
+					}
+					if test.rejection == "denied" {
+						return json.RawMessage(`{"status":403}`), nil
 					}
 					if test.cancel {
 						cancel()
@@ -181,12 +194,26 @@ func TestWebsiteMoveInto(t *testing.T) {
 					if test.unboundTask {
 						id = "other-task"
 					}
+					if test.rejection == "poll" {
+						return json.RawMessage(`{"account_mismatch":true,"before_dispatch":true}`), nil
+					}
 					return json.RawMessage(`{"success":true,"data":{"taskInfo":{"taskId":"` + id + `","status":"Succeed"},"batchFileResults":[{"srcFile":{"fileId":"selected"},"errCode":"0000"}]}}`), nil
 				}
 				t.Fatalf("unexpected request: %+v", request)
 				return nil, nil
 			}
 			name, result, err := d.RelocateInto(ctx, core.NativePath("/report.txt"), core.NativePath("/target"))
+			if test.rejection != "" {
+				want, wantSubmits := core.Unknown, 1
+				if test.rejection == "before" {
+					want, wantSubmits = core.Unchanged, 0
+				}
+				if name != "" || result.Effect != want || submits != wantSubmits || core.CodeOf(err) != core.UpstreamAccessDenied ||
+					errors.Is(err, ErrWebsiteBindingMismatch) != (test.rejection != "denied") {
+					t.Fatalf("move receipt = %q, %+v, %v, submissions = %d", name, result, err, submits)
+				}
+				return
+			}
 			switch {
 			case test.cancel:
 				if polls != 0 || !errors.Is(err, context.Canceled) {
@@ -270,7 +297,7 @@ func testPersonalDriveRead(t *testing.T, website bool) {
 	ctx := t.Context()
 	const principal core.Principal = "fixture"
 	var wrongFile, cyclic, denied bool
-	var recycleCalls, taskCalls int
+	var recycleCalls, taskCalls, legacyRemoveCalls int
 	var cancelRecycle context.CancelFunc
 	taskStatus := "Succeed"
 	taskReceiptID := "task-1"
@@ -310,6 +337,18 @@ func testPersonalDriveRead(t *testing.T, website bool) {
 			} else {
 				t.Fatalf("wrong native cursor %q", req.Page.Cursor)
 			}
+		case fileAPI + "recyclebin/list":
+			if !website || req.Parent != "" || req.Page.Size != 100 {
+				t.Fatalf("invalid recycle page request: %+v", req)
+			}
+			switch req.Page.Cursor {
+			case "":
+				io.WriteString(w, `{"success":true,"data":{"items":[{"fileId":"r-1","name":"sample","type":"folder","trashedAt":"2025-01-01T08:00:00+08:00"}],"nextPageCursor":"trash-2"}}`)
+			case "trash-2":
+				io.WriteString(w, `{"success":true,"data":{"items":[{"fileId":"r-2","name":"sample","type":"file","size":5}],"nextPageCursor":null}}`)
+			default:
+				t.Fatal("wrong recycle continuation")
+			}
 		case fileAPI + "getDownloadUrl":
 			if req.ID != "id-1" {
 				t.Fatalf("grant requested for wrong file %q", req.ID)
@@ -323,11 +362,15 @@ func testPersonalDriveRead(t *testing.T, website bool) {
 				data = `{"success":true,"data":{"url":"https://body.fixture/object?signature=fixture"}}`
 			}
 			io.WriteString(w, data)
-		case fileAPI + "batchDelete":
+		case fileAPI + "batchDelete", fileAPI + "recyclebin/batchTrash":
 			if !website || len(req.IDs) != 1 || req.IDs[0] != "id-1" {
-				t.Fatalf("wrong recycle target %+v", req)
+				t.Fatalf("wrong removal target %+v", req)
 			}
-			recycleCalls++
+			if r.URL.String() == fileAPI+"batchDelete" {
+				legacyRemoveCalls++
+			} else {
+				recycleCalls++
+			}
 			if cancelRecycle != nil {
 				cancelRecycle()
 			}
@@ -446,6 +489,18 @@ func testPersonalDriveRead(t *testing.T, website bool) {
 		t.Fatalf("list did not carry an empty native page: %+v %v", page, err)
 	}
 	if website {
+		req := core.ListRequest{Query: core.Trash(folder), Limit: 1, CursorTTL: time.Minute}
+		first, recycleErr := c.List(ctx, principal, req)
+		if recycleErr != nil || first.NextCursor == nil || len(first.Items) != 1 || first.Items[0].Kind != core.Directory ||
+			first.Items[0].Recycle == nil || first.Items[0].Recycle.OriginalPath != "" || first.Items[0].Recycle.DeletedAt == nil {
+			t.Fatalf("unexpected first recycle page: %+v %v", first, recycleErr)
+		}
+		req.Cursor = *first.NextCursor
+		last, recycleErr := c.List(ctx, principal, req)
+		if recycleErr != nil || last.NextCursor != nil || len(last.Items) != 1 || last.Items[0].Name != first.Items[0].Name ||
+			last.Items[0].Kind != core.File || last.Items[0].Address != (core.Address{}) || last.Items[0].Recycle != nil {
+			t.Fatalf("unexpected final recycle page: %+v %v", last, recycleErr)
+		}
 		denied = true
 		if _, err := c.Open(ctx, principal, page.Items[0].Address, core.OpenOptions{}); core.CodeOf(err) != core.UpstreamAccessDenied || errors.Is(err, ErrWebsiteSignIn) || contentRequests != 0 {
 			t.Fatalf("file permission denial prompted reconnect or opened content: %v", err)
@@ -493,35 +548,51 @@ func testPersonalDriveRead(t *testing.T, website bool) {
 	}
 	cyclic = false
 	address := page.Items[0].Address
-	if change, err := c.Remove(ctx, principal, address, core.RemoveOptions{Target: core.RemoveEmptyDirectory}); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || recycleCalls != 0 {
-		t.Fatalf("typed directory removal reached recycle: %+v %v", change, err)
+	fileOnly := core.RemoveOptions{Target: core.RemoveNonDirectory}
+	trash := core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemoveTrash}
+	for _, policy := range []core.RemoveOptions{
+		{Target: core.RemoveEmptyDirectory, Disposition: core.RemoveTrash},
+		{Disposition: core.RemoveTrash, When: core.IfPresent()},
+		{Target: core.RemoveNonDirectory, Disposition: core.RemovePermanent},
+	} {
+		if change, err := c.Remove(ctx, principal, address, policy); change.Effect != core.Unchanged ||
+			core.CodeOf(err) != core.UnsupportedOperation || recycleCalls != 0 || legacyRemoveCalls != 0 {
+			t.Fatalf("unsupported removal policy %v reached dispatch: %+v %v", policy, change, err)
+		}
 	}
 	if !website {
+		if change, err := c.Remove(ctx, principal, address, trash); change.Effect != core.Unchanged ||
+			core.CodeOf(err) != core.UnsupportedOperation {
+			t.Fatalf("application source accepted website trash: %+v %v", change, err)
+		}
 		return
 	}
+	if change, err := c.Remove(ctx, principal, address, fileOnly); change.Effect != core.Applied ||
+		err != nil || legacyRemoveCalls != 1 || recycleCalls != 0 {
+		t.Fatalf("legacy removal dispatch changed: %+v %v", change, err)
+	}
 	wrongFile = true
-	fileOnly := core.RemoveOptions{Target: core.RemoveNonDirectory}
-	if change, err := c.Remove(ctx, principal, address, fileOnly); change.Effect != core.Unknown || core.CodeOf(err) != core.InvalidUpstreamResponse {
+	if change, err := c.Remove(ctx, principal, address, trash); change.Effect != core.Unknown || core.CodeOf(err) != core.InvalidUpstreamResponse {
 		t.Fatalf("recycle receipt claimed a different file: %+v %v", change, err)
 	}
 	wrongFile = false
 	recycling, stopRecycle := context.WithCancel(ctx)
 	cancelRecycle = stopRecycle
-	if change, err := c.Remove(recycling, principal, address, fileOnly); change.Effect != core.Unknown || !errors.Is(err, context.Canceled) || taskCalls != 0 {
+	if change, err := c.Remove(recycling, principal, address, trash); change.Effect != core.Unknown || !errors.Is(err, context.Canceled) || taskCalls != 1 {
 		t.Fatalf("canceled recycle did not preserve its uncertain effect: %+v %v", change, err)
 	}
 	cancelRecycle = nil
 	taskStatus = "unexpected"
-	if change, err := c.Remove(ctx, principal, address, fileOnly); change.Effect != core.Unknown || core.CodeOf(err) != core.InvalidUpstreamResponse {
+	if change, err := c.Remove(ctx, principal, address, trash); change.Effect != core.Unknown || core.CodeOf(err) != core.InvalidUpstreamResponse {
 		t.Fatalf("unrecognized recycle status was accepted: %+v %v", change, err)
 	}
 	taskStatus = "Succeed"
 	taskReceiptID = "unrelated"
-	if change, err := c.Remove(ctx, principal, address, fileOnly); change.Effect != core.Unknown || core.CodeOf(err) != core.InvalidUpstreamResponse {
+	if change, err := c.Remove(ctx, principal, address, trash); change.Effect != core.Unknown || core.CodeOf(err) != core.InvalidUpstreamResponse {
 		t.Fatalf("unbound recycle task was accepted: %+v %v", change, err)
 	}
 	taskReceiptID = "task-1"
-	if change, err := c.Remove(ctx, principal, address, fileOnly); change.Effect != core.Applied || err != nil || recycleCalls != 5 || taskCalls != 3 {
+	if change, err := c.Remove(ctx, principal, address, trash); change.Effect != core.Applied || err != nil || recycleCalls != 5 || taskCalls != 4 {
 		t.Fatalf("bound recycle did not complete: %+v %v", change, err)
 	}
 }

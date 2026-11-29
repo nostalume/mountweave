@@ -10,13 +10,12 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"unicode/utf8"
 
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/drivers/internal/httpcontent"
 )
 
 const endpoint = "https://open.feishu.cn/open-apis/drive/v1"
@@ -42,8 +41,7 @@ type Driver struct {
 	exports      map[string]string
 	allowRemove  bool
 	closed       atomic.Bool
-	mu           sync.Mutex
-	failed       []io.Closer
+	cleanup      httpcontent.ResponseCleanup
 }
 
 // Open verifies the selected folder. A non-nil failed result still owns
@@ -65,10 +63,8 @@ func Open(ctx context.Context, options Options) (*Driver, error) {
 			return nil, core.Fail(core.InvalidRequest, errors.New("unsupported Feishu document export format"))
 		}
 	}
-	d := &Driver{root: options.RootToken, client: *options.Client, limit: options.MaxResponseBytes,
+	d := &Driver{root: options.RootToken, client: httpcontent.IsolatedClient(options.Client), limit: options.MaxResponseBytes,
 		resolvePages: options.MaxResolvePages, exports: exports, allowRemove: options.AllowRemove}
-	d.client.Jar = nil
-	d.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	_, err := d.page(ctx, d.root, "", 1)
 	if err != nil {
 		d.closed.Store(true)
@@ -115,40 +111,28 @@ func (d *Driver) request(ctx context.Context, method, route, byteRange string, b
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		var request *url.Error
-		if errors.As(err, &request) {
-			err = request.Err
-		}
-		err = nativeIO(err)
+		err = httpcontent.ControlIOError(err)
 		if resp != nil {
-			err = errors.Join(err, d.closeBody(resp.Body))
+			err = errors.Join(err, d.cleanup.CloseControlBody(resp.Body))
 		}
 		return nil, true, errors.Join(core.Fail(core.UpstreamFailure, err), ctx.Err())
 	}
 	return resp, true, nil
 }
 
-// A transport or cleanup EOF must not end a native directory iterator.
-func nativeIO(err error) error {
-	if errors.Is(err, io.EOF) {
-		return fmt.Errorf("native I/O failed: %v: %w", err, io.ErrUnexpectedEOF)
-	}
-	return err
-}
-
 // reply reports a successful native envelope independently of response cleanup.
 // Its data may be absent for operations that have no response fields.
 func (d *Driver) reply(resp *http.Response) (data *json.RawMessage, nativeCode int64, err error) {
-	defer func() { err = errors.Join(err, d.closeBody(resp.Body)) }()
+	defer func() { err = errors.Join(err, d.cleanup.CloseControlBody(resp.Body)) }()
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
 		return nil, 0, core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, d.limit+1))
 	if int64(len(raw)) > d.limit {
-		return nil, 0, core.Fail(core.ResponseBudgetExceeded, nativeIO(err))
+		return nil, 0, core.Fail(core.ResponseBudgetExceeded, httpcontent.FailedEOF(err))
 	}
 	if err != nil {
-		return nil, 0, core.Fail(core.UpstreamFailure, nativeIO(err))
+		return nil, 0, core.Fail(core.UpstreamFailure, httpcontent.FailedEOF(err))
 	}
 	var reply struct {
 		Code *int64          `json:"code"`
@@ -194,28 +178,10 @@ func (d *Driver) envelope(resp *http.Response, out any) error {
 	return err
 }
 
-func (d *Driver) closeBody(body io.Closer) error {
-	if err := nativeIO(body.Close()); err != nil {
-		d.mu.Lock()
-		d.failed = append(d.failed, body)
-		d.mu.Unlock()
-		return err
-	}
-	return nil
-}
-
 // Close retries failed response cleanup. The client and transport stay borrowed.
 func (d *Driver) Close() error {
 	d.closed.Store(true)
-	d.mu.Lock()
-	bodies := d.failed
-	d.failed = nil
-	d.mu.Unlock()
-	var err error
-	for _, body := range bodies {
-		err = errors.Join(err, d.closeBody(body))
-	}
-	return err
+	return d.cleanup.Retry()
 }
 
 var _ core.Driver = (*Driver)(nil)

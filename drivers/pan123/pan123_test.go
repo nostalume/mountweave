@@ -193,7 +193,12 @@ func TestWebsiteMutations(t *testing.T) {
 		core.CodeOf(err) != core.UnsupportedOperation || site.calls != 0 {
 		t.Fatal("directory rename reached dispatch", result, err, site.calls)
 	}
-	if result, err := c.Remove(ctx, "u", dir, core.RemoveOptions{Target: core.RemoveNonDirectory}); result.Effect != core.Unchanged ||
+	if result, err := c.Remove(ctx, "u", file, core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemovePermanent}); result.Effect != core.Unchanged ||
+		core.CodeOf(err) != core.UnsupportedOperation || site.calls != 0 {
+		t.Fatal("permanent deletion reached recycling", result, err, site.calls)
+	}
+	trash := core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemoveTrash}
+	if result, err := c.Remove(ctx, "u", dir, trash); result.Effect != core.Unchanged ||
 		core.CodeOf(err) != core.UnsupportedOperation || site.calls != 0 {
 		t.Fatal("directory recycle reached dispatch", result, err, site.calls)
 	}
@@ -209,7 +214,7 @@ func TestWebsiteMutations(t *testing.T) {
 		result.Target.Effect != core.Applied || result.Target.Before != core.TargetMissing || err != nil {
 		t.Fatal("rename did not preserve the native effect", result, err)
 	}
-	if result, err := c.Remove(ctx, "u", file, core.RemoveOptions{Target: core.RemoveNonDirectory}); result.Effect != core.Applied ||
+	if result, err := c.Remove(ctx, "u", file, trash); result.Effect != core.Applied ||
 		err != nil || site.calls != 4 {
 		t.Fatal("file recycle did not preserve the native effect", result, err, site.calls)
 	}
@@ -698,7 +703,7 @@ func TestRootsPagesAndAuthorizedBody(t *testing.T) {
 	if change, err := c.Mkdir(ctx, "u", core.Path("/remote/folder%中")); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/mkdir") != 0 {
 		t.Fatal("default directory creation was not disabled", change, err)
 	}
-	if change, err := c.Remove(ctx, "u", core.Path("/remote/p%+中")); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/trash") != 0 || s.count("/list") != calls {
+	if change, err := c.Remove(ctx, "u", core.Path("/remote/p%+中"), core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemoveTrash}); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/trash") != 0 || s.count("/list") != calls {
 		t.Fatal("default file removal was not disabled", change, err)
 	}
 }
@@ -726,12 +731,19 @@ func TestNativeDifferencesAndFailureBoundaries(t *testing.T) {
 	if change, err := c.Remove(ctx, "u", core.Path("/remote/denied")); change.Effect != core.Unchanged || core.CodeOf(err) != core.PermissionDenied || s.count("/list") != lists {
 		t.Fatal("unauthorized trash request", change, err)
 	}
-	for _, policy := range []core.RemoveOptions{{When: core.IfPresent()}, {Target: core.RemoveNonDirectory}} {
+	trash := core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemoveTrash}
+	for _, policy := range []core.RemoveOptions{
+		{When: core.IfPresent()},
+		{Target: core.RemoveNonDirectory},
+		{Disposition: core.RemoveTrash, When: core.IfPresent()},
+		{Disposition: core.RemoveTrash, Target: core.RemoveEmptyDirectory},
+		{Disposition: core.RemovePermanent, Target: core.RemoveNonDirectory},
+	} {
 		if change, err := c.Remove(ctx, "u", file, policy); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/list") != lists {
 			t.Fatal(policy, change, err)
 		}
 	}
-	if change, err := c.Remove(ctx, "u", core.Path("/remote/sub")); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/trash") != 0 {
+	if change, err := c.Remove(ctx, "u", core.Path("/remote/sub"), trash); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/trash") != 0 {
 		t.Fatal("directory was not refused", change, err)
 	}
 	for index, tc := range []struct {
@@ -740,7 +752,7 @@ func TestNativeDifferencesAndFailureBoundaries(t *testing.T) {
 		code   core.Code
 	}{{"", core.Applied, ""}, {"trash-refused", core.Unknown, core.UpstreamFailure}, {"trash-truncated", core.Unknown, core.InvalidUpstreamResponse}} {
 		s.set(tc.mode)
-		change, err := c.Remove(ctx, "u", file)
+		change, err := c.Remove(ctx, "u", file, trash)
 		if change.Effect != tc.effect || change.Before != core.TargetUnknown || (tc.code == "") != (err == nil) ||
 			err != nil && core.CodeOf(err) != tc.code || s.count("/trash") != index+1 {
 			t.Fatal(tc.mode, change, err)
@@ -751,7 +763,7 @@ func TestNativeDifferencesAndFailureBoundaries(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		change, err := c.Remove(call, "u", file)
+		change, err := c.Remove(call, "u", file, trash)
 		if change.Effect != core.Unknown {
 			t.Errorf("canceled removal effect: %v", change)
 		}

@@ -24,6 +24,7 @@ type fixture struct {
 	bodyURL, apiURL, redirectURL string
 	bodyCalls                    int
 	removed                      bool
+	trashFault                   string
 	entered, release             chan struct{}
 }
 
@@ -36,8 +37,30 @@ func (s *fixture) control(w http.ResponseWriter, r *http.Request) {
 	p := q.Get("path")
 	s.mu.Lock()
 	s.calls = append(s.calls, r.Method+" "+r.URL.RequestURI())
+	trashFault := s.trashFault
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
+	if r.URL.Path == "/v1/disk/trash/resources" {
+		offset, err := strconv.Atoi(q.Get("offset"))
+		if err != nil || offset < 0 || offset > 1 || r.Method != "GET" || p != "/" || q.Get("limit") != "1" || q.Get("sort") != "path" {
+			http.Error(w, "invalid recycle request", 400)
+			return
+		}
+		identity := fmt.Sprintf("trash:/sample_%d", offset)
+		original := "disk:/Archive/sample"
+		if trashFault == "repeated" {
+			identity = "trash:/sample"
+		}
+		if trashFault == "unknown" {
+			original = ""
+		}
+		item := resource{Path: identity, OriginPath: original, Type: "file"}
+		limit, total := int64(1), int64(2)
+		position := int64(offset)
+		page := &resourcePage{Path: "trash:/", Offset: &position, Limit: &limit, Total: &total, Items: []resource{item}}
+		json.NewEncoder(w).Encode(resource{Path: "trash:/", Type: "dir", Embedded: page})
+		return
+	}
 	if strings.Contains(r.URL.Path, "/operations/") {
 		if strings.HasSuffix(r.URL.Path, "/wait") {
 			select {
@@ -370,6 +393,56 @@ func TestPathPagesAndAuthorizedBody(t *testing.T) {
 	}
 }
 
+func TestRecycleBinRootAndNativeIdentities(t *testing.T) {
+	s, scoped, c, _ := setup(t)
+	ctx := context.Background()
+	if iter, err := scoped.EnumerateTrash(ctx, core.NativePath("/")); iter != nil || core.CodeOf(err) != core.UnsupportedOperation {
+		t.Fatal(iter, err)
+	}
+	d, err := Open(ctx, Options{Endpoint: s.apiURL + "/v1/disk", Token: "synthetic", Client: &scoped.api})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Install("/personal", d); err != nil {
+		t.Fatal(err)
+	}
+	if iter, err := d.EnumerateTrash(ctx, core.NativePath("/archive")); iter != nil || core.CodeOf(err) != core.UnsupportedOperation {
+		t.Fatal(iter, err)
+	}
+
+	request := core.ListRequest{Query: core.Trash(core.Path("/personal")), Limit: 1, CursorTTL: time.Minute}
+	first, err := c.List(ctx, "u", request)
+	if err != nil || len(first.Items) != 1 || first.Items[0].Name != "sample" || first.Items[0].Address != (core.Address{}) ||
+		first.Items[0].Recycle == nil || first.Items[0].Recycle.OriginalPath != "/personal/Archive/sample" || first.NextCursor == nil {
+		t.Fatal(first, err)
+	}
+	continued := request
+	continued.Cursor = *first.NextCursor
+	last, err := c.List(ctx, "u", continued)
+	if err != nil || len(last.Items) != 1 || last.Items[0].Name != "sample" || last.Items[0].Address != (core.Address{}) ||
+		last.Items[0].Recycle == nil || last.Items[0].Recycle.OriginalPath != first.Items[0].Recycle.OriginalPath || last.NextCursor != nil {
+		t.Fatal(last, err)
+	}
+
+	s.mu.Lock()
+	s.trashFault = "repeated"
+	s.mu.Unlock()
+	first, err = c.List(ctx, "u", request)
+	if err != nil || first.NextCursor == nil {
+		t.Fatal(first, err)
+	}
+	continued.Cursor = *first.NextCursor
+	if _, err = c.List(ctx, "u", continued); core.CodeOf(err) != core.InvalidUpstreamResponse {
+		t.Fatal("continued with a repeated native identity", err)
+	}
+	s.mu.Lock()
+	s.trashFault = "unknown"
+	s.mu.Unlock()
+	if _, err = c.List(ctx, "u", request); core.CodeOf(err) != core.InvalidUpstreamResponse {
+		t.Fatal("accepted a missing historic location", err)
+	}
+}
+
 func TestChangesCancellationAndRetirement(t *testing.T) {
 	s, d, c, m := setup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -458,6 +531,7 @@ func TestResponseFailuresAndUnknownReceipts(t *testing.T) {
 		contentTransport = http.DefaultTransport
 	}
 	var redirectBody, finalBody *brokenClose
+	var controlBodies []*brokenClose
 	const secret = "private-signed-query"
 	d.content.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path == "/blob" {
@@ -516,7 +590,9 @@ func TestResponseFailuresAndUnknownReceipts(t *testing.T) {
 	d.api.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		response, err := base.RoundTrip(r)
 		if err == nil && r.Method == "PUT" {
-			response.Body = &brokenClose{ReadCloser: response.Body, fail: true}
+			body := &brokenClose{ReadCloser: response.Body, fail: true}
+			controlBodies = append(controlBodies, body)
+			response.Body = body
 		}
 		return response, err
 	})
@@ -532,6 +608,9 @@ func TestResponseFailuresAndUnknownReceipts(t *testing.T) {
 					payload = `{"status":"success","status":123}`
 				}
 				body := &brokenClose{ReadCloser: io.NopCloser(strings.NewReader(payload)), fail: !malformed}
+				if body.fail {
+					controlBodies = append(controlBodies, body)
+				}
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: body}, nil
 			}
 			return base.RoundTrip(r)
@@ -545,15 +624,19 @@ func TestResponseFailuresAndUnknownReceipts(t *testing.T) {
 			t.Fatal("partial JSON and cleanup confirmation confused", malformed, change, err)
 		}
 	}
-	d.mu.Lock()
-	for _, owned := range d.failed {
-		if b, ok := owned.(*brokenClose); ok {
-			b.fail = false
-		}
+	if len(controlBodies) != 2 {
+		t.Fatalf("expected two failing control response bodies, got %d", len(controlBodies))
 	}
-	d.mu.Unlock()
+	for _, body := range controlBodies {
+		body.fail = false
+	}
 	if err := c.Close(ctx); err != nil {
 		t.Fatal(err)
+	}
+	for _, body := range controlBodies {
+		if body.closes != 2 {
+			t.Fatal("control response cleanup was not retried exactly once", body.closes)
+		}
 	}
 	if redirectBody.closes != 2 || finalBody.closes != 2 {
 		t.Fatal("download response cleanup was not retried exactly once", redirectBody.closes, finalBody.closes)

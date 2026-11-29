@@ -17,7 +17,11 @@ import (
 
 const (
 	// WebsiteOrigin hosts the authenticated Quark Drive page.
-	WebsiteOrigin   = "https://pan.quark.cn"
+	WebsiteOrigin = "https://pan.quark.cn"
+	// WebsiteLoginURL opens the official website for sign-in.
+	WebsiteLoginURL = WebsiteOrigin + "/"
+	// WebsiteURL opens the signed-in file listing.
+	WebsiteURL      = WebsiteOrigin + "/list"
 	websitePageSize = 50
 	maxWebsitePages = 200
 )
@@ -363,18 +367,23 @@ func (l *websiteListing) next(ctx context.Context) ([]entry, error) {
 		return nil, core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	files := make([]entry, 0, len(reply.Items))
-	ids := make(map[string]struct{}, len(reply.Items))
+	seen := l.seen
+	if seen == nil {
+		seen = make(map[string]struct{}, len(reply.Items))
+	}
 	for _, item := range reply.Items {
-		_, alreadySeen := l.seen[item.FID]
-		_, duplicate := ids[item.FID]
-		if alreadySeen || duplicate {
-			return nil, core.Fail(core.InvalidUpstreamResponse, nil)
-		}
 		file, err := item.entry(l.parent)
+		if _, duplicate := seen[item.FID]; duplicate {
+			err = core.Fail(core.InvalidUpstreamResponse, nil)
+		}
 		if err != nil {
+			// Retrying the same page must retain only the earlier pages' identities.
+			for _, added := range files {
+				delete(seen, added.fid)
+			}
 			return nil, err
 		}
-		ids[file.fid] = struct{}{}
+		seen[file.fid] = struct{}{}
 		files = append(files, file)
 	}
 	l.page, l.total = page, *reply.Total
@@ -383,13 +392,7 @@ func (l *websiteListing) next(ctx context.Context) ([]entry, error) {
 		l.seen = nil
 		return files, io.EOF
 	}
-	if l.seen == nil {
-		l.seen = ids
-	} else {
-		for id := range ids {
-			l.seen[id] = struct{}{}
-		}
-	}
+	l.seen = seen
 	return files, nil
 }
 

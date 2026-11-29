@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path"
@@ -54,7 +55,7 @@ func (d *Driver) Mkdir(ctx context.Context, at core.NativeAddress) (core.Change,
 		Exists bool   `json:"exist"`
 	}
 	if err := d.call(ctx, "create", fields, &receipt); err != nil {
-		return uncertain, err
+		return websiteMutationFailure(err)
 	}
 	if receipt.ID == "" || receipt.ID == rootID || receipt.ID == parent.id || len(receipt.ID) > 64 ||
 		(receipt.Name != "" && receipt.Name != name) || (receipt.Parent != "" && receipt.Parent != parent.id) {
@@ -128,7 +129,7 @@ func (d *Driver) Relocate(ctx context.Context, source, target core.NativeAddress
 	}
 	unknown := core.Change{Effect: core.Unknown}
 	if err := d.call(ctx, "update", args, &receipt); err != nil {
-		return unknown, err
+		return websiteMutationFailure(err)
 	}
 	if !receipt.Occupied && (receipt.ID != file.id || receipt.Name != name) {
 		return unknown, core.Fail(core.InvalidUpstreamResponse, nil)
@@ -179,8 +180,8 @@ func (d *Driver) RelocateInto(ctx context.Context, source, directory core.Native
 		Parent string   `json:"toParentFileId"`
 	}{[]string{file.id}, parent.id}
 	unknown := core.Change{Effect: core.Unknown}
-	if err := d.runBatch(ctx, "batchMove", request, file.id); err != nil {
-		return "", unknown, err
+	if change, err := d.runBatch(ctx, "batchMove", request, file.id); err != nil {
+		return "", change, err
 	}
 	name, err := d.movedName(ctx, parent.id, file.id)
 	if err != nil {
@@ -243,13 +244,26 @@ type batchReceipt struct {
 	} `json:"batchFileResults"`
 }
 
-// Remove uses the website's ordinary single-file delete and confirms its native ID.
+// Remove dispatches the legacy file deletion operation.
 func (d *Driver) Remove(ctx context.Context, at core.NativeAddress, options ...core.RemoveOptions) (core.Change, error) {
+	return d.remove(ctx, at, "batchDelete", options...)
+}
+
+// RemoveWithDisposition recycles one regular file through the personal website.
+func (d *Driver) RemoveWithDisposition(ctx context.Context, at core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
+	if options.Disposition != core.RemoveTrash {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
+	options.Disposition = ""
+	return d.remove(ctx, at, "recyclebin/batchTrash", options)
+}
+
+func (d *Driver) remove(ctx context.Context, at core.NativeAddress, route string, options ...core.RemoveOptions) (core.Change, error) {
 	unchanged := core.Change{Effect: core.Unchanged}
 	if len(options) > 1 || at.Value() == "/" {
 		return unchanged, core.Fail(core.InvalidRequest, nil)
 	}
-	if d.website.Call == nil || len(options) == 1 && (!options[0].When.Empty() ||
+	if d.website.Call == nil || len(options) == 1 && (options[0].Disposition != "" || !options[0].When.Empty() ||
 		options[0].Target != "" && options[0].Target != core.RemoveNonDirectory) {
 		return unchanged, core.Fail(core.UnsupportedOperation, nil)
 	}
@@ -263,17 +277,15 @@ func (d *Driver) Remove(ctx context.Context, at core.NativeAddress, options ...c
 	if err := d.check(ctx); err != nil {
 		return unchanged, err
 	}
-	if err := d.runBatch(ctx, "batchDelete", map[string][]string{"fileIds": {file.id}}, file.id); err != nil {
-		return core.Change{Effect: core.Unknown}, err
-	}
-	return core.Change{Effect: core.Applied}, nil
+	return d.runBatch(ctx, route, map[string][]string{"fileIds": {file.id}}, file.id)
 }
 
-func (d *Driver) runBatch(ctx context.Context, route string, request any, id string) error {
+func (d *Driver) runBatch(ctx context.Context, route string, request any, id string) (core.Change, error) {
 	var receipt batchReceipt
 	if err := d.call(ctx, route, request, &receipt); err != nil {
-		return err
+		return websiteMutationFailure(err)
 	}
+	unknown := core.Change{Effect: core.Unknown}
 	if task := receipt.TaskID; task != "" {
 		// The personal website offers background status after 15 seconds.
 		poll, cancel := context.WithTimeoutCause(ctx, 15*time.Second, core.Fail(core.UpstreamTimeout, context.DeadlineExceeded))
@@ -282,37 +294,44 @@ func (d *Driver) runBatch(ctx context.Context, route string, request any, id str
 		for {
 			receipt = batchReceipt{}
 			if err := d.call(poll, "task/get", map[string]string{"taskId": task}, &receipt); err != nil {
-				return errors.Join(err, context.Cause(poll))
+				return unknown, errors.Join(err, context.Cause(poll))
 			}
 			switch {
 			case receipt.TaskInfo.ID == "" && receipt.TaskInfo.Status == "" && receipt.TaskID == "" && len(receipt.Results) == 0:
 				// The result is not visible yet.
 			case receipt.TaskInfo.ID != task:
-				return core.Fail(core.InvalidUpstreamResponse, nil)
+				return unknown, core.Fail(core.InvalidUpstreamResponse, nil)
 			case receipt.TaskInfo.Status == "Succeed":
 				break polling
 			case receipt.TaskInfo.Status == "Running":
 			case receipt.TaskInfo.Status == "Failed" || receipt.TaskInfo.Status == "PartialSucceed":
-				return core.Fail(core.UpstreamFailure, nil)
+				return unknown, core.Fail(core.UpstreamFailure, nil)
 			default:
-				return core.Fail(core.InvalidUpstreamResponse, nil)
+				return unknown, core.Fail(core.InvalidUpstreamResponse, nil)
 			}
 			timer := time.NewTimer(1500 * time.Millisecond)
 			select {
 			case <-timer.C:
 			case <-poll.Done():
 				timer.Stop()
-				return context.Cause(poll)
+				return unknown, context.Cause(poll)
 			}
 		}
 	}
 	if len(receipt.Results) != 1 || receipt.Results[0].Source.ID != id || receipt.Results[0].Code == "" {
-		return core.Fail(core.InvalidUpstreamResponse, nil)
+		return unknown, core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	if receipt.Results[0].Code != "0000" {
-		return core.Fail(core.UpstreamFailure, nil)
+		return unknown, core.Fail(core.UpstreamFailure, nil)
 	}
-	return nil
+	return core.Change{Effect: core.Applied}, nil
+}
+
+func websiteMutationFailure(err error) (core.Change, error) {
+	if errors.Is(err, errWebsiteAccountBeforeDispatch) {
+		return core.Change{Effect: core.Unchanged}, err
+	}
+	return core.Change{Effect: core.Unknown}, err
 }
 
 // Website calls fixed file operations inside an authenticated Mobile Cloud page.
@@ -396,6 +415,7 @@ func (w Website) request(ctx context.Context, route, accountID string, data json
 		Status          int
 		SignIn          bool `json:"sign_in"`
 		AccountMismatch bool `json:"account_mismatch"`
+		BeforeDispatch  bool `json:"before_dispatch"`
 	}
 	if json.Unmarshal(raw, &reply) != nil {
 		return core.Fail(core.InvalidUpstreamResponse, nil)
@@ -404,6 +424,9 @@ func (w Website) request(ctx context.Context, route, accountID string, data json
 		return core.Fail(core.UpstreamAccessDenied, ErrWebsiteSignIn)
 	}
 	if reply.AccountMismatch {
+		if reply.BeforeDispatch {
+			return core.Fail(core.UpstreamAccessDenied, errWebsiteAccountBeforeDispatch)
+		}
 		return core.Fail(core.UpstreamAccessDenied, ErrWebsiteBindingMismatch)
 	}
 	switch reply.Status {
@@ -423,9 +446,9 @@ const websiteRequest = `async ({route, account, data}) => {
 	const status = (status) => JSON.stringify({status});
 	if (window !== window.top || location.origin !== "https://yun.139.com" ||
 		!location.pathname.startsWith("/w/")) return status(401);
-	const batch = route === "batchDelete" || route === "batchMove" || route === "task/get";
+	const batch = route === "batchDelete" || route === "batchMove" || route === "task/get" || route === "recyclebin/batchTrash";
 	const grant = route === "upload-grant", complete = route === "upload-complete";
-	if (route !== "account" && route !== "list" && route !== "getDownloadUrl" && route !== "create" && route !== "update" && !batch && !grant && !complete) return "{}";
+	if (route !== "account" && route !== "list" && route !== "recyclebin/list" && route !== "getDownloadUrl" && route !== "create" && route !== "update" && !batch && !grant && !complete) return "{}";
 	for (let i=0;i<12 && !window.MCloudVM;i++) await new Promise(resolve=>setTimeout(resolve,250));
 	const identity = () => {
 		const auth = window.MCloudVM?.$store?.state?.auth;
@@ -435,18 +458,18 @@ const websiteRequest = `async ({route, account, data}) => {
 	};
 	const user = identity();
 	if (!user) return status(401);
-	const accountMismatch = JSON.stringify({account_mismatch:true});
-	const identityFailure = () => {
+	const accountMismatch = (before_dispatch) => JSON.stringify({account_mismatch:true, before_dispatch});
+	const identityFailure = (before = false) => {
 		const current = identity();
 		if (!current) return status(401);
-		if (current !== user) return accountMismatch;
+		if (current !== user) return accountMismatch(before);
 	};
 	const subject = new TextEncoder().encode("mweave:mobilepan:personal:" + user);
 	const digest = await crypto.subtle.digest("SHA-256", subject);
 	const id = Array.from(new Uint8Array(digest), b=>b.toString(16).padStart(2,"0")).join("");
-	const failure = identityFailure();
+	const failure = identityFailure(true);
 	if (failure) return failure;
-	if (route !== "account" && account !== id) return accountMismatch;
+	if (route !== "account" && account !== id) return accountMismatch(true);
 	if (route === "account") return result({account:id});
 
 	const chunks = window.webpackJsonp;
@@ -481,7 +504,8 @@ const websiteRequest = `async ({route, account, data}) => {
 				exist:[true,"true",1,"1"].includes(exist), rapidUpload:[true,"true",1,"1"].includes(rapidUpload),
 				partCount, part:{partNumber, partSize, uploadUrl:typeof uploadUrl === "string" && uploadUrl.length <= 16384 ? uploadUrl : ""}});
 		}
-		const operation = route === "task/get" ? "/task/get" : "/file/"+route;
+		if (route === "recyclebin/list") data.pageInfo.pageCursor ??= null;
+		const operation = route.includes("/") ? "/"+route : "/file/"+route;
 		const reply = await send({url:u.href+operation, method:"POST", headers:{}, data, timeout:6500});
 		const failure = identityFailure();
 		if (failure) return failure;
@@ -510,9 +534,10 @@ const websiteRequest = `async ({route, account, data}) => {
 		const {items, nextPageCursor, fileId, size, url} = reply.data ?? {};
 		if (route === "getDownloadUrl") return typeof url === "string" && url.length <= 16384
 			? result({fileId, size, url}) : "{}";
+		if (route === "recyclebin/list" && nextPageCursor === undefined) return "{}";
 		if (!Array.isArray(items) || items.length > data.pageInfo.pageSize) return "{}";
-		const encoded = result({items:items.map(({fileId,parentFileId,name,type,size,updatedAt}) =>
-			({fileId,parentFileId,name,type,size,updatedAt})), nextPageCursor});
+		const encoded = result({items:items.map(({fileId,parentFileId,name,type,size,updatedAt,trashedAt}) =>
+			({fileId,parentFileId,name,type,size,updatedAt,trashedAt})), nextPageCursor});
 		return encoded.length <= 524288 ? encoded : status(413);
 	} catch (error) {
 		return identityFailure() || status(Number(error?.status) || 502);
@@ -525,8 +550,11 @@ var ErrWebsiteSignIn = errors.New("sign in to the selected Mobile Cloud account"
 // ErrWebsiteBindingMismatch reports a different website account or native folder.
 var ErrWebsiteBindingMismatch = errors.New("the Mobile Cloud website account or folder differs from the selected binding")
 
+var errWebsiteAccountBeforeDispatch = fmt.Errorf("Mobile Cloud mutation was not sent: %w", ErrWebsiteBindingMismatch)
+
 var (
 	_ core.Remover            = (*Driver)(nil)
+	_ core.DispositionRemover = (*Driver)(nil)
 	_ core.Relocator          = (*Driver)(nil)
 	_ core.DirectoryRelocator = (*Driver)(nil)
 )

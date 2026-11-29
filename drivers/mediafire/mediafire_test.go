@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -575,6 +576,157 @@ func TestBrowserWebsiteFolderMutations(t *testing.T) {
 	}
 	if moveCalls != 3 {
 		t.Fatalf("native move requests = %d", moveCalls)
+	}
+
+	c, err := core.New(core.Options{Authorize: func(context.Context, core.Principal, core.Action, core.Address) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close(ctx) }()
+	if _, err := c.Install("/media", d); err != nil {
+		t.Fatal(err)
+	}
+	fault = ""
+	at := core.Path("/media" + folder)
+	limits := core.TreeOptions{MaxEntries: 1, MaxPlanBytes: 1}
+	for _, mode := range []core.RemoveDisposition{core.RemovePermanent, core.RemoveTrash} {
+		got, err := c.RemoveTree(ctx, "alice", at, limits, core.DirectoryRemoveOptions{Scope: core.Subtree, Disposition: mode})
+		if mode == core.RemovePermanent {
+			if core.CodeOf(err) != core.UnsupportedOperation || got.Change.Effect != core.Unchanged || calls != 7 {
+				t.Fatal(got, err, calls)
+			}
+		} else if err != nil || got.Change.Effect != core.Applied || len(got.Items) != 1 || calls != 8 {
+			t.Fatal(got, err, calls)
+		}
+	}
+}
+
+func TestBrowserWebsiteTrash(t *testing.T) {
+	const account = "bound"
+	const folderKey = "folder0000000"
+	var calls int
+	var fault string
+	folders := make([]trashRow, trashChunkSize)
+	for i := range folders {
+		folders[i] = trashRow{FolderKey: fmt.Sprintf("folder%07d", i), Name: "Archive", Date: "2026-07-03 12:13:14"}
+	}
+	session := NewBrowserSession(func(_ context.Context, script string, data json.RawMessage) (json.RawMessage, error) {
+		var q browserRequest
+		if err := json.Unmarshal(data, &q); err != nil {
+			t.Fatal(err)
+		}
+		result := browserReply{Account: account, Status: http.StatusOK}
+		switch q.Operation {
+		case "list":
+			rows := "[]"
+			if q.List.FolderKey == "myfiles" && q.List.ContentType == "folders" {
+				rows = fmt.Sprintf(`[{"folderkey":%q,"name":"private"}]`, folderKey)
+			}
+			result.Body = json.RawMessage(fmt.Sprintf(`{"response":{"action":"folder/get_content","result":"Success","folder_content":{
+                "folderkey":%q,"content_type":%q,"chunk_number":1,"more_chunks":"no",%q:%s}}}`,
+				q.List.FolderKey, q.List.ContentType, q.List.ContentType, rows))
+		case "list-trash":
+			calls++
+			if q.Account != account || !strings.Contains(script, "/api/1.5/device/get_trash.php") {
+				t.Fatal("recycle list lost the authenticated account or native endpoint")
+			}
+			page := trashChunk{Type: q.List.ContentType, Size: "100", Chunk: json.Number(strconv.FormatInt(q.List.Chunk, 10)), Count: "101"}
+			switch {
+			case page.Type == "folders" && page.Chunk == "1":
+				page.Folders = folders
+			case page.Type == "folders" && page.Chunk == "2":
+				page.Folders = []trashRow{{FolderKey: "folder0000100", Name: "Archive"}}
+				if fault == "repeated" {
+					page.Folders[0] = folders[0]
+				}
+			case page.Type == "files" && page.Chunk == "1":
+				page.Count = "1"
+				page.Files = []trashRow{{QuickKey: "file00000000001", Filename: "Archive", Size: "5", Date: "2026-07-03T12:13:14+08:00"}}
+			default:
+				t.Fatalf("unexpected native recycle chunk %+v", q.List)
+			}
+			if fault == "count" {
+				page.Count = "0"
+			} else if fault == "account" {
+				result.Account = "other"
+			}
+			var err error
+			result.Body, err = json.Marshal(map[string]receipt{"response": {Action: "device/get_trash", Result: "Success", TrashContent: &page}})
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatalf("unexpected browser operation %q", q.Operation)
+		}
+		return json.Marshal(result)
+	}, nil, nil)
+
+	ctx := t.Context()
+	options := WebsiteOptions{Account: account, Session: session, RootPath: "/private", Release: func() error { return nil }}
+	narrow, err := OpenWebsite(ctx, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := narrow.EnumerateTrash(ctx, core.NativePath("/")); core.CodeOf(err) != core.UnsupportedOperation || calls != 0 {
+		t.Fatal("narrow root accessed personal recycle bin", err)
+	}
+	options.RootPath = "/"
+	root, err := OpenWebsite(ctx, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = errors.Join(root.Close(), narrow.Close()) })
+	open := func() core.Iterator {
+		it, err := root.EnumerateTrash(ctx, core.NativePath("/"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = it.Close() })
+		return it
+	}
+	for _, scenario := range []struct {
+		fault string
+		code  core.Code
+	}{{"count", core.InvalidUpstreamResponse}, {"account", core.UpstreamAccessDenied}} {
+		fault = scenario.fault
+		if _, err := open().Next(ctx, 1); core.CodeOf(err) != scenario.code {
+			t.Fatal(scenario.fault, err)
+		}
+	}
+
+	fault = ""
+	limit := root.limit
+	root.limit = 1
+	_, err = open().Next(ctx, 1)
+	root.limit = limit
+	if core.CodeOf(err) != core.ResponseBudgetExceeded {
+		t.Fatal("buffered website receipt exceeded bound", err)
+	}
+
+	fault = "repeated"
+	it := open()
+	first, err := it.Next(ctx, 1)
+	if err != nil || len(first) != trashChunkSize || first[0].Recycle != nil {
+		t.Fatalf("unexpected first native chunk %d %v", len(first), err)
+	}
+	if _, err := it.Next(ctx, 1); core.CodeOf(err) != core.InvalidUpstreamResponse {
+		t.Fatal("adjacent duplicate identity accepted", err)
+	}
+	fault = ""
+	if second, err := it.Next(ctx, 1); err != nil || len(second) != 1 || second[0].Kind != core.Directory {
+		t.Fatal("second folder chunk", second, err)
+	}
+	files, err := it.Next(ctx, 1)
+	if err != io.EOF || len(files) != 1 || files[0].Kind != core.File || files[0].Name != "Archive" ||
+		files[0].Recycle == nil || files[0].Recycle.OriginalPath != "" || files[0].Recycle.DeletedAt == nil ||
+		files[0].Recycle.DeletedAt.UTC().Format("15:04:05") != "04:13:14" {
+		t.Fatal("file chunk did not carry optional history", files, err)
+	}
+	before := calls
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := open().Next(canceled, 1); !errors.Is(err, context.Canceled) || calls != before {
+		t.Fatal("canceled recycle listing reached browser", err)
 	}
 }
 

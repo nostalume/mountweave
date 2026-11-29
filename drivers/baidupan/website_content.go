@@ -77,7 +77,7 @@ func (d *Website) Open(ctx context.Context, address core.NativeAddress, options 
 		return opened, err
 	}
 	if download.File.Account != "" && download.File.Account != wanted.Account {
-		return opened, core.Fail(core.UpstreamAccessDenied, errors.New("website download account differs from the saved binding"))
+		return opened, core.Fail(core.UpstreamAccessDenied, ErrWebsiteBindingMismatch)
 	}
 	if download.File != wanted || response == nil || response.Body == nil || response.Uncompressed ||
 		response.ContentLength < -1 || response.Request == nil || response.Request.Method != http.MethodGet ||

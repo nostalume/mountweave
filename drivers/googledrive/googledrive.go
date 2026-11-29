@@ -152,21 +152,31 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	}
 	d := &Driver{api: httpcontent.IsolatedClient(o.Client), content: httpcontent.IsolatedClient(o.ContentClient),
 		exports: exports, limit: o.MaxResponseBytes, resolvePages: o.MaxResolvePages}
-	id := cmp.Or(o.RootID, "root")
+	id := o.RootID
+	if id == "" {
+		id = "root"
+	}
 	key := o.RootResourceKey
 	if o.RootPath != "" {
 		key = ""
 	}
 	root, err := d.getItem(ctx, item{ID: id, ResourceKey: key})
-	if err == nil && root.meta.Kind == core.Directory && o.RootPath != "" && o.RootPath != "/" {
+	if err == nil && root.meta.Kind != core.Directory {
+		err = core.Fail(core.NotDirectory, nil)
+	}
+	if err == nil {
 		d.root = root
-		root, err = d.resolve(ctx, o.RootPath)
+		if o.RootPath != "" && o.RootPath != "/" {
+			root, err = d.resolve(ctx, o.RootPath)
+		}
 	}
 	if err == nil && root.meta.Kind != core.Directory {
 		err = core.Fail(core.NotDirectory, nil)
 	}
 	if err == nil {
-		root.ResourceKey = cmp.Or(root.ResourceKey, o.RootResourceKey)
+		if root.ResourceKey == "" {
+			root.ResourceKey = o.RootResourceKey
+		}
 		if root.ResourceKey != "" && !headerPart(root.ID) {
 			err = core.Fail(core.InvalidUpstreamResponse, errors.New("root ID cannot carry its resource key"))
 		}
@@ -216,7 +226,10 @@ func (d *Driver) do(client *http.Client, req *http.Request, private bool) (*http
 			if errors.As(err, &failure) {
 				err = failure.Err
 			}
-			err = failedEOF(err)
+			err = httpcontent.FailedEOF(err)
+		}
+		if response != nil && response.Body != nil {
+			err = errors.Join(err, d.cleanup.CloseBody(response.Body))
 		}
 		return nil, errors.Join(core.Fail(core.UpstreamFailure, err), req.Context().Err())
 	}
@@ -248,10 +261,10 @@ func (d *Driver) readJSON(response *http.Response, output any) error {
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, d.limit+1))
 	if int64(len(data)) > d.limit {
-		return errors.Join(core.Fail(core.ResponseBudgetExceeded, nil), failedEOF(err))
+		return errors.Join(core.Fail(core.ResponseBudgetExceeded, nil), httpcontent.FailedEOF(err))
 	}
 	if err != nil {
-		return core.Fail(core.InvalidUpstreamResponse, failedEOF(err))
+		return core.Fail(core.InvalidUpstreamResponse, httpcontent.FailedEOF(err))
 	}
 	if err := json.Unmarshal(data, output); err != nil {
 		return core.Fail(core.InvalidUpstreamResponse, err)
@@ -291,34 +304,6 @@ func (d *Driver) responseFailure(response *http.Response, native bool) error {
 		}
 	}
 	return core.Fail(code, errors.Join(fmt.Errorf("Google Drive returned HTTP %d: %s", response.StatusCode, reason), readErr))
-}
-
-// Failed I/O EOF is not successful native enumeration. Rewrite only affected
-// branches, retaining diagnostics, classifications and independent causes.
-func failedEOF(err error) error {
-	if !errors.Is(err, io.EOF) {
-		return err
-	}
-	causes := []error{errors.New(err.Error())}
-	var collect func(error)
-	collect = func(cause error) {
-		if !errors.Is(cause, io.EOF) {
-			causes = append(causes, cause)
-			return
-		}
-		switch failure := cause.(type) {
-		case interface{ Unwrap() []error }:
-			for _, child := range failure.Unwrap() {
-				collect(child)
-			}
-		case interface{ Unwrap() error }:
-			collect(failure.Unwrap())
-		default:
-			causes = append(causes, io.ErrUnexpectedEOF)
-		}
-	}
-	collect(err)
-	return core.Fail(core.CodeOf(err), errors.Join(causes...))
 }
 
 // Close retries retained short-response cleanup after Core has canceled and

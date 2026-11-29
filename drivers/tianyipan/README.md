@@ -16,6 +16,11 @@ native file ID and validates the exact completed task and successful file ID.
 Unconfirmed effects are reported as unknown. Directory and conditional
 removal remain unsupported.
 
+`Core.List` with a trash query lists the selected personal drive root's recycle
+bin through the same account-bound website session. Directory mounts require
+proof of the recycled entry's original scope. Historical paths and deletion
+times are currently omitted.
+
 `Core.Move` renames one regular file in its current directory. An occupied
 name is reported as a conflict. The Driver confirms the same native file ID
 at the requested destination. Cross-directory moves and conditional renames

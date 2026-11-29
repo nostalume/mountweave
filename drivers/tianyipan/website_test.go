@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	core "github.com/nostalume/mountweave"
 )
@@ -153,6 +154,148 @@ func TestWebsiteReopensBoundFolderAndReadsPageTwoOriginal(t *testing.T) {
 	}
 	if err := errors.Join(read.Body.Close(), d.Close(), d.Close()); err != nil || releases != 1 {
 		t.Fatalf("unexpected release %d: %v", releases, err)
+	}
+}
+
+func TestWebsiteRecycleListing(t *testing.T) {
+	account := strings.Repeat("a", 64)
+	count := trashPageSize + 1
+	folders := make([]item, trashPageSize)
+	for i := range folders {
+		folders[i] = item{ID: fmt.Sprint(i + 100), Name: "sample", Folder: true}
+	}
+	pages, repeated := 0, false
+	session := NewBrowserSession(func(_ context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
+		var request websiteRequest
+		if err := json.Unmarshal(args, &request); err != nil {
+			t.Fatal(err)
+		}
+		pages++
+		if request.Operation != "recycle-list" || request.Account != account || request.ID != rootID || request.Page != pages {
+			t.Fatalf("incorrect recycle page request: %+v", request)
+		}
+		reply := websiteResponse{Account: account, Folder: rootID, Page: pages, Count: &count, Items: folders}
+		if pages == 2 {
+			reply.Items = []item{{ID: "9007199254740993", Name: "sample"}}
+			if repeated {
+				reply.Items = folders[:1]
+			}
+		}
+		return json.Marshal(reply)
+	})
+	d := &Website{session: session, account: account, root: item{ID: "100", Folder: true}}
+	root := core.NativePath("/")
+	if _, err := d.EnumerateTrash(t.Context(), root); core.CodeOf(err) != core.UnsupportedOperation || pages != 0 {
+		t.Fatalf("a folder mount reached account-wide recycle listing: %v", err)
+	}
+	d.root.ID = rootID
+	list, err := d.EnumerateTrash(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer list.Close()
+	first, err := list.Next(t.Context(), 1)
+	if err != nil || len(first) != trashPageSize || first[0].Kind != core.Directory {
+		t.Fatalf("first recycle page: %d items, %v", len(first), err)
+	}
+	last, err := list.Next(t.Context(), 1)
+	if err != io.EOF || len(last) != 1 || last[0].Name != first[0].Name ||
+		last[0].Kind != core.File || last[0].Recycle != nil || last[0].Size != nil {
+		t.Fatalf("final recycle page: %+v, %v", last, err)
+	}
+	if _, err := list.Next(t.Context(), 1); err != io.EOF || pages != 2 {
+		t.Fatalf("listing continued after its terminal page: %v", err)
+	}
+	pages, repeated = 0, true
+	list, err = d.EnumerateTrash(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer list.Close()
+	if _, err := list.Next(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := list.Next(t.Context(), 1); core.CodeOf(err) != core.InvalidUpstreamResponse {
+		t.Fatalf("repeated native identity across pages was accepted: %v", err)
+	}
+}
+
+func TestWebsiteRecycleContinuationCancellation(t *testing.T) {
+	ctx, timeout := context.WithTimeout(t.Context(), 3*time.Second)
+	defer timeout()
+	account := strings.Repeat("a", 64)
+	count := trashPageSize + 1
+	folders := make([]item, trashPageSize)
+	for i := range folders {
+		folders[i] = item{ID: fmt.Sprint(i + 100), Name: "folder", Folder: true}
+	}
+	entered := make(chan int, 1)
+	session := NewBrowserSession(func(call context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
+		var request websiteRequest
+		if err := json.Unmarshal(args, &request); err != nil {
+			return nil, err
+		}
+		reply := websiteResponse{Account: account, Folder: rootID, Page: request.Page, Count: &count, Items: folders}
+		if request.Page != 1 {
+			entered <- request.Page
+			<-call.Done()
+			// A browser call can finish with a receipt as cancellation arrives.
+			reply.Items = []item{{ID: "999", Name: "late"}}
+		}
+		return json.Marshal(reply)
+	})
+	d := &Website{session: session, account: account, root: item{ID: rootID, Folder: true}}
+	openCtx, cancelOpen := context.WithCancel(ctx)
+	list, err := d.EnumerateTrash(openCtx, core.NativePath("/"))
+	cancelOpen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer list.Close()
+	if items, err := list.Next(ctx, 1); err != nil || len(items) != trashPageSize {
+		t.Fatalf("iterator did not outlive its open request: %d items, %v", len(items), err)
+	}
+	call, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+	for _, attempt := range []struct {
+		call context.Context
+		stop func()
+	}{
+		{call, cancelCall},
+		{ctx, func() {
+			if err := list.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		result := make(chan error, 1)
+		go func() {
+			items, err := list.Next(attempt.call, 1)
+			if len(items) != 0 {
+				err = fmt.Errorf("returned %d cancelled items: %v", len(items), err)
+			}
+			result <- err
+		}()
+		select {
+		case page := <-entered:
+			if page != 2 {
+				t.Fatalf("cancelled continuation advanced to page %d", page)
+			}
+		case <-ctx.Done():
+			t.Fatal("continuation did not start")
+		}
+		attempt.stop()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled continuation returned %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("continuation did not observe cancellation")
+		}
+	}
+	if _, err := list.Next(t.Context(), 1); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("closed recycle iterator returned %v", err)
 	}
 }
 

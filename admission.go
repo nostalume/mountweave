@@ -12,6 +12,7 @@ type Action string
 const (
 	StatAction        Action = "stat"
 	ListAction        Action = "list"
+	TrashListAction   Action = "trash_list" // Grants all historical names in this mount's recycle bin.
 	ReadAction        Action = "read"
 	CreateAction      Action = "create"
 	CreateChildAction Action = "create_child" // Grants creation of a new direct child under this directory.

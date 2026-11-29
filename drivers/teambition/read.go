@@ -141,17 +141,13 @@ func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (item,
 	if path == "/" {
 		return current, nil
 	}
-	for _, name := range strings.Split(path[1:], "/") {
+	for name := range strings.SplitSeq(path[1:], "/") {
 		if current.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
 		scan := listing{driver: d, parent: current.id}
-		found, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) (string, string) {
-			prefix := "work:"
-			if f.meta.Kind == core.Directory {
-				prefix = "folder:"
-			}
-			return prefix + f.id, f.meta.Name
+		found, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) ([2]string, string) {
+			return [2]string{string(f.meta.Kind), f.id}, f.meta.Name
 		})
 		if err != nil {
 			return item{}, err

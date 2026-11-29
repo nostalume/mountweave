@@ -31,9 +31,10 @@ type Record struct {
 	Pending bool
 }
 
-// Save succeeds only after a complete, durable replacement. The host owns
-// encoding, exclusive writer admission, and storage; loads must not fall back
-// from an incomplete or pending record to an older confirmed credential.
+// Save succeeds only after a complete, durable replacement. The writer saves
+// a known rotation even during shutdown. The host owns encoding, exclusive
+// writer admission, and storage; loads must not fall back from an incomplete
+// or pending record to an older confirmed credential.
 type Save func(context.Context, Record) error
 
 // Source owns one refresh writer. Cancellation of a waiter does not cancel a
@@ -105,45 +106,58 @@ func (s *Source) access(ctx context.Context, rejected string) (string, error) {
 }
 func (s *Source) startLocked(saveOnly bool) {
 	s.pending = make(chan struct{})
-	token, refreshFailure := s.token, s.refreshFailure
+	token := s.token
 	go func() {
-		known := saveOnly
 		var err error
 		if saveOnly {
-			err = refreshFailure
-		} else if commitErr := s.save(s.life, Record{Token: token, Pending: true}); commitErr != nil {
-			// A failed checkpoint prevents external refresh. RetrySave only saves
-			// a known rotated credential.
-			err = errors.Join(ErrPersistence, commitErr)
-		} else if cause := s.life.Err(); cause != nil {
-			err = cause
-		} else {
-			token, err = s.refresh(s.life, token.Refresh)
-			known = token.Refresh != ""
-			if err == nil && !known {
-				err = errors.New("refresh returned an unusable token")
-			}
-			if err != nil {
-				err = errors.Join(ErrRefreshUncertain, err)
-			}
-			refreshFailure = err
+			s.mu.Lock()
+			err = s.refreshFailure
+			s.mu.Unlock()
 		}
-		var dirty bool
+		known := saveOnly
+		if !saveOnly {
+			if commitErr := s.save(s.life, Record{Token: token, Pending: true}); commitErr != nil {
+				// No external refresh was invoked. Reload/reconcile the checkpoint;
+				// RetrySave is reserved for a known rotated credential.
+				err = errors.Join(ErrPersistence, commitErr)
+			} else if cause := s.life.Err(); cause != nil {
+				err = cause
+			} else {
+				token, err = s.refresh(s.life, token.Refresh)
+				known = token.Refresh != ""
+				if err == nil && !known {
+					err = errors.New("refresh returned an unusable token")
+				}
+				if err != nil {
+					err = errors.Join(ErrRefreshUncertain, err)
+				}
+				s.mu.Lock()
+				s.refreshFailure = err
+				s.mu.Unlock()
+			}
+		}
 		if known {
-			if saveErr := s.save(s.life, Record{Token: token}); saveErr != nil {
-				dirty = true
+			// Preserve the new refresh token even when persistence fails. Never retry the old token.
+			s.mu.Lock()
+			s.token = token
+			s.dirty = true
+			s.mu.Unlock()
+			if saveErr := s.save(context.WithoutCancel(s.life), Record{Token: token}); saveErr != nil {
 				err = errors.Join(err, ErrPersistence, saveErr)
-			} else if !saveOnly && (token.Access == "" || !time.Now().Before(token.ExpiresAt)) {
-				err = errors.Join(err, ErrUnusableAccess)
+			} else {
+				s.mu.Lock()
+				s.dirty = false
+				s.mu.Unlock()
+				if !saveOnly && (token.Access == "" || !time.Now().Before(token.ExpiresAt)) {
+					err = errors.Join(err, ErrUnusableAccess)
+				}
 			}
 		}
 		s.mu.Lock()
-		// Waiters observe the terminal state and retain any new token even
-		// when its durable save failed. A retry never uses the old token.
-		if known {
-			s.token = token
+		s.failed = err
+		if err == nil {
+			s.dirty = false
 		}
-		s.dirty, s.failed, s.refreshFailure = dirty, err, refreshFailure
 		close(s.pending)
 		s.pending = nil
 		s.mu.Unlock()

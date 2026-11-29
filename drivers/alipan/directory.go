@@ -14,9 +14,12 @@ func (d *Driver) OpenDirectory(ctx context.Context, pAddress core.NativeAddress)
 	}
 	p := pAddress.Value()
 
-	f, err := d.resolveFolder(ctx, p)
+	f, err := d.resolve(ctx, p)
 	if err != nil {
 		return nil, err
+	}
+	if f.Type != "folder" {
+		return nil, core.Fail(core.NotDirectory, nil)
 	}
 	return &directoryScope{iterator: &iterator{driver: d, parent: f.ID, files: make(map[string]nativeFile)}}, nil
 }

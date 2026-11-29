@@ -23,10 +23,14 @@ same mount. The native move preserves existing entries and may choose a
 different name. The driver checks the completed task, reads back the same
 file ID and returns the actual name.
 
-Single-file removal uses the website's ordinary deletion operation and verifies
-completion for the original file ID. Recovery through the website Trash remains
-unverified. File bytes
-stream through the isolated HTTP client. The host keeps the account key,
+Explicit Trash for a single regular file uses the personal website's recycle
+operation. It verifies completion for the original file ID. The live
+acceptance confirmed that the test file appeared in the recycle bin and could
+be restored. A personal-drive root mounted with a website session supports
+recycle-bin listing through `Core.List`. The listing shows deletion time when
+supplied. The original path is unavailable. Permanent removal is unsupported.
+
+File bytes stream through the isolated HTTP client. The host keeps the account key,
 verified folder ID and profile reference for reopening. Closed fixtures cover
 listing, original-file reads and ranges. The CLI also verified session reopen,
 an original-file prefix and a nonzero byte range against the personal drive.

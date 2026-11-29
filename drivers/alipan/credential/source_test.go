@@ -188,20 +188,30 @@ func TestUncertainRefreshIsNeverAutomaticallyRetried(t *testing.T) {
 	}
 }
 func TestCloseWaitsForRefreshAcknowledgement(t *testing.T) {
-	for _, phase := range []string{"checkpoint", "refresh"} {
+	for _, phase := range []string{"checkpoint", "refresh", "confirmation"} {
 		t.Run(phase, func(t *testing.T) {
 			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			block := func(ctx context.Context) { close(started); <-ctx.Done(); close(canceled); <-release }
 			refreshes := 0
+			var confirmed string
 			source, err := credential.New(credential.Record{Token: credential.Token{Refresh: "old"}}, func(ctx context.Context, _ string) (credential.Token, error) {
 				refreshes++
-				if phase == "refresh" {
+				if phase != "checkpoint" {
 					block(ctx)
+				}
+				if phase == "confirmation" {
+					return fresh(), nil
 				}
 				return credential.Token{}, ctx.Err()
 			}, func(ctx context.Context, record credential.Record) error {
 				if phase == "checkpoint" && record.Pending {
 					block(ctx)
+				}
+				if !record.Pending {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					confirmed = record.Token.Refresh
 				}
 				return nil
 			})
@@ -227,6 +237,9 @@ func TestCloseWaitsForRefreshAcknowledgement(t *testing.T) {
 				}
 				if phase == "checkpoint" && (err != nil || refreshes != 0) {
 					t.Fatal("shutdown invoked refresh after checkpoint", err)
+				}
+				if phase == "confirmation" && (err != nil || confirmed != "new-refresh") {
+					t.Fatal("close lost the confirmed credential", err)
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("close stalled after acknowledgement")
