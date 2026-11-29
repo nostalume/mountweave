@@ -258,42 +258,47 @@ func PrivateIOError(err error) error {
 // FailedEOF maps transport and cleanup EOF to an incomplete response, so it
 // cannot terminate enumeration. It preserves the error code and other causes.
 func FailedEOF(err error) error {
-	if !errors.Is(err, io.EOF) {
-		return err
-	}
-	causes := []error{errors.New(err.Error())}
-	var collect func(error)
-	collect = func(cause error) {
-		if !errors.Is(cause, io.EOF) {
-			causes = append(causes, cause)
-			return
-		}
-		switch failure := cause.(type) {
-		case interface{ Unwrap() []error }:
-			for _, child := range failure.Unwrap() {
-				collect(child)
-			}
-		case interface{ Unwrap() error }:
-			collect(failure.Unwrap())
-		default:
-			causes = append(causes, io.ErrUnexpectedEOF)
-		}
-	}
-	collect(err)
-	return core.Fail(core.CodeOf(err), errors.Join(causes...))
-}
-
-// ControlIOError retains the native cause without the URL wrapper.
-// A transport or cleanup EOF must not signal a successful listing end.
-func ControlIOError(err error) error {
-	var wrapped *url.Error
-	if errors.As(err, &wrapped) {
-		err = wrapped.Err
-	}
 	if errors.Is(err, io.EOF) {
-		return fmt.Errorf("native I/O failed: %v: %w", err, io.ErrUnexpectedEOF)
+		return incompleteResponse{err}
 	}
 	return err
+}
+
+type incompleteResponse struct{ error }
+
+func (e incompleteResponse) Error() string {
+	return e.error.Error() + ": " + io.ErrUnexpectedEOF.Error()
+}
+
+func (e incompleteResponse) Is(target error) bool {
+	return target == io.ErrUnexpectedEOF || target != io.EOF && errors.Is(e.error, target)
+}
+
+func (e incompleteResponse) As(target any) bool { return errors.As(e.error, target) }
+
+// ControlIOError strips URL wrappers and retains independent failure causes.
+func ControlIOError(err error) error {
+	var wrapped *url.Error
+	if !errors.As(err, &wrapped) {
+		return FailedEOF(err)
+	}
+	switch failure := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := failure.Unwrap()
+		clean := make([]error, len(causes))
+		for i, cause := range causes {
+			clean[i] = ControlIOError(cause)
+		}
+		return errors.Join(clean...)
+	case *core.Error:
+		clean := *failure
+		clean.Cause = ControlIOError(failure.Cause)
+		return &clean
+	case interface{ Unwrap() error }:
+		return ControlIOError(failure.Unwrap())
+	default:
+		return ControlIOError(wrapped.Err)
+	}
 }
 
 // ResponseCleanup retains failed closes of HTTP responses owned by a Driver.
