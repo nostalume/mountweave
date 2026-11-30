@@ -35,10 +35,7 @@ func TestLocalChangesAndInputBoundaries(t *testing.T) {
 	root := t.TempDir()
 	c := newCore(t, core.Options{})
 	defer closeCore(t, c)
-	storage, err := local.New(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	storage := newLocal(t, root)
 	// Single removal needs its mutation capability, not a directory read scope.
 	if _, err := c.Install("/files", struct {
 		core.Driver
@@ -110,6 +107,11 @@ func TestLocalChangesAndInputBoundaries(t *testing.T) {
 	if changed.Effect != core.Unchanged {
 		t.Fatal(changed)
 	}
+	changed, err = c.Remove(ctx, "alice", core.Path("/files/folder/complete"), core.RemoveOptions{Disposition: core.RemovePermanent})
+	code(t, err, core.UnsupportedOperation)
+	if changed.Effect != core.Unchanged {
+		t.Fatal(changed)
+	}
 	changed, err = c.Remove(ctx, "alice", core.Path("/files/folder/complete"), core.RemoveOptions{Target: core.RemoveNonDirectory})
 	if err != nil || changed.Effect != core.Applied {
 		t.Fatal(changed, err)
@@ -137,6 +139,57 @@ func TestLocalChangesAndInputBoundaries(t *testing.T) {
 	}
 
 }
+
+func TestExplicitRemoval(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "folder", "empty"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, root, "folder/sample", []byte("contents"))
+	blockPurge := true
+	c := newCore(t, core.Options{Authorize: func(_ context.Context, _ core.Principal, a core.Action, p core.Address) error {
+		if blockPurge && a == core.PurgeAction && p.Value() == "/files/folder/sample" {
+			return errors.New("permanent removal denied on the primary path")
+		}
+		return nil
+	}})
+	defer closeCore(t, c)
+	m := mountLocal(t, c, root)
+	if err := c.BindAlias(ctx, "/alias", m, "/folder"); err != nil {
+		t.Fatal(err)
+	}
+	target := core.Path("/alias/sample")
+	purge := core.RemoveOptions{Disposition: core.RemovePermanent, Target: core.RemoveNonDirectory}
+	for _, tc := range []struct {
+		disposition core.RemoveDisposition
+		code        core.Code
+	}{
+		{"invalid", core.InvalidRequest},
+		{core.RemoveTrash, core.UnsupportedOperation},
+		{core.RemovePermanent, core.PermissionDenied},
+	} {
+		attempt := purge
+		attempt.Disposition = tc.disposition
+		result, err := c.Remove(ctx, "alice", target, attempt)
+		code(t, err, tc.code)
+		if result.Effect != core.Unchanged {
+			t.Fatal(result)
+		}
+	}
+	blockPurge = false
+	result, err := c.Remove(ctx, "alice", target, purge)
+	if err != nil || result.Effect != core.Applied {
+		t.Fatal(result, err)
+	}
+	result, err = c.Remove(ctx, "alice", core.Path("/files/folder/empty"), core.RemoveOptions{
+		Disposition: core.RemovePermanent, Target: core.RemoveEmptyDirectory,
+	})
+	if err != nil || result.Effect != core.Applied {
+		t.Fatal(result, err)
+	}
+}
+
 func ptr(n int64) *int64 { return &n }
 
 func TestChangeReceiptsSurviveErrorsAndCancellation(t *testing.T) {
@@ -244,11 +297,8 @@ func TestMutationKeepsOtherMountsAndOpenedBodiesIndependent(t *testing.T) {
 		write(t, other, name, nil)
 	}
 	mountLocal(t, c, root)
-	d, err := local.New(other)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = c.Install("/other", d); err != nil {
+	d := newLocal(t, other)
+	if _, err := c.Install("/other", d); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -327,10 +377,7 @@ func TestMutationWaitsForBorrowedReadAcknowledgment(t *testing.T) {
 					close(input.release)
 				}
 			}()
-			storage, err := local.New(root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 32})
-			if err != nil {
-				t.Fatal(err)
-			}
+			storage := newLocal(t, root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 32})
 			m := installCopyMount(t, c, "/files", storage)
 			if replace {
 				write(t, root, "new", []byte("old"))
@@ -412,10 +459,7 @@ func TestCompletePublication(t *testing.T) {
 	ctx := context.Background()
 	root, staging := t.TempDir(), t.TempDir()
 	opts := local.Options{StagingDirectory: staging, MaxStagingBytes: 8, MaxConcurrentCommits: 1}
-	d, err := local.New(root, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root, opts)
 	c := newCore(t, core.Options{Authorize: func(_ context.Context, p core.Principal, a core.Action, _ core.Address) error {
 		if p == "creator" && a == core.WriteAction {
 			return errors.New("replacement denied")
@@ -494,10 +538,7 @@ func TestCompletePublication(t *testing.T) {
 	if change.Effect != core.Unchanged || core.CodeOf(err) != core.NotFile || input.reads.Load() != 0 {
 		t.Fatal(change, err)
 	}
-	plain, err := local.New(t.TempDir(), local.Options{MaxConcurrentCommits: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	plain := newLocal(t, t.TempDir(), local.Options{MaxConcurrentCommits: 1})
 	installCopyMount(t, c, "/plain", plain)
 	change, err = c.Write(ctx, "alice", core.Path("/plain/new"), input, ptr(3), replace)
 	if change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || input.reads.Load() != 0 {
@@ -535,10 +576,7 @@ func TestPublicationCompetitionAndBudget(t *testing.T) {
 		t.Skip("native publication is unavailable on this platform")
 	}
 	root, staging := t.TempDir(), t.TempDir()
-	d, err := local.New(root, local.Options{StagingDirectory: staging, MaxStagingBytes: 8})
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root, local.Options{StagingDirectory: staging, MaxStagingBytes: 8})
 	c := newCore(t, core.Options{})
 	defer closeCore(t, c)
 	installCopyMount(t, c, "/files", d)
@@ -634,10 +672,7 @@ func TestExclusivePublicationCompetition(t *testing.T) {
 		t.Skip("native publication unavailable")
 	}
 	root, staging := t.TempDir(), t.TempDir()
-	d, err := local.New(root, local.Options{StagingDirectory: staging, MaxStagingBytes: 8})
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root, local.Options{StagingDirectory: staging, MaxStagingBytes: 8})
 	c := newCore(t, core.Options{})
 	defer closeCore(t, c)
 	m := installCopyMount(t, c, "/files", d)

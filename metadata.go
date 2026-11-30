@@ -23,16 +23,26 @@ type Metadata struct {
 	Kind       Kind
 	Size       *int64
 	ModifiedAt *time.Time
+	Recycle    *RecycleInfo
+}
+
+// RecycleInfo carries optional historical observations of a recycled entry.
+// A Driver reports the original path within its native tree root. Core
+// projects that location into the mount's tree. It can refer to a newer item.
+type RecycleInfo struct {
+	OriginalPath string     `json:"original_path,omitempty"`
+	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
 }
 
 type Entry struct {
-	Evidence   Evidence   `json:"evidence,omitzero"`
-	Address    Address    `json:"address"`
-	Name       string     `json:"name"`
-	Kind       Kind       `json:"kind"`
-	Size       *int64     `json:"size"`
-	ModifiedAt *time.Time `json:"modified_at"`
-	Virtual    bool       `json:"virtual"`
+	Evidence   Evidence     `json:"evidence,omitzero"`
+	Address    Address      `json:"address,omitzero"`
+	Name       string       `json:"name"`
+	Kind       Kind         `json:"kind"`
+	Size       *int64       `json:"size"`
+	ModifiedAt *time.Time   `json:"modified_at"`
+	Recycle    *RecycleInfo `json:"recycle,omitempty"`
+	Virtual    bool         `json:"virtual"`
 }
 
 func virtualEntry(p Address) Entry {
@@ -48,14 +58,9 @@ func project(p Address, m Metadata) (Entry, error) {
 }
 
 func projectMetadata(p Address, m Metadata, leaf bool) (Entry, error) {
-	if m.Evidence.Validator != (Validator{}) && !m.Evidence.Validator.Valid() {
-		return Entry{}, Fail(InvalidUpstreamResponse, errors.New("invalid native validator"))
-	}
-	if m.Kind != File && m.Kind != Directory && !(p.prefix && m.Kind == PrefixGroup) && !(leaf && m.Kind == SymbolicLink) {
-		return Entry{}, Fail(InvalidUpstreamResponse, nil)
-	}
-	if m.Size != nil && (*m.Size < 0 || m.Kind != File) {
-		return Entry{}, Fail(InvalidUpstreamResponse, nil)
+	modifiedAt, err := validateMetadata(m, p.prefix, leaf)
+	if err != nil {
+		return Entry{}, err
 	}
 	e := virtualEntry(p)
 	if p.namespace == KeyNamespace {
@@ -64,18 +69,39 @@ func projectMetadata(p Address, m Metadata, leaf bool) (Entry, error) {
 	e.Kind = m.Kind
 	e.Evidence = m.Evidence
 	e.Virtual = false
-	if m.Size != nil {
-		n := *m.Size
-		e.Size = &n
-	}
+	e.Size = copyPointer(m.Size)
 	if m.ModifiedAt != nil {
-		t := m.ModifiedAt.UTC()
-		if t.Year() < 1 || t.Year() > 9999 {
-			return Entry{}, Fail(InvalidUpstreamResponse, errors.New("invalid metadata timestamp"))
-		}
-		e.ModifiedAt = &t
+		e.ModifiedAt = &modifiedAt
 	}
 	return e, nil
+}
+
+func copyPointer[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	value := *p
+	return &value
+}
+
+func validateMetadata(m Metadata, prefix, leaf bool) (time.Time, error) {
+	if m.Evidence.Validator != (Validator{}) && !m.Evidence.Validator.Valid() {
+		return time.Time{}, Fail(InvalidUpstreamResponse, errors.New("invalid native validator"))
+	}
+	if m.Kind != File && m.Kind != Directory && !(prefix && m.Kind == PrefixGroup) && !(leaf && m.Kind == SymbolicLink) {
+		return time.Time{}, Fail(InvalidUpstreamResponse, nil)
+	}
+	if m.Size != nil && (*m.Size < 0 || m.Kind != File) {
+		return time.Time{}, Fail(InvalidUpstreamResponse, nil)
+	}
+	if m.ModifiedAt == nil {
+		return time.Time{}, nil
+	}
+	t := m.ModifiedAt.UTC()
+	if year := t.Year(); year < 1 || year > 9999 {
+		return time.Time{}, Fail(InvalidUpstreamResponse, errors.New("invalid metadata timestamp"))
+	}
+	return t, nil
 }
 
 func (c *Core) Stat(ctx context.Context, p Principal, target Address, selections ...ReadSelection) (Entry, error) {
@@ -100,12 +126,9 @@ func (c *Core) inspect(ctx context.Context, p Principal, action Action, target A
 		return Entry{}, err
 	}
 	defer turn.finish(false)
-	if len(selections) > 1 {
-		return Entry{}, Fail(InvalidRequest, nil)
-	}
-	var selection ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
+	selection, err := ParseReadSelection(selections)
+	if err != nil {
+		return Entry{}, err
 	}
 	if err := selection.When.Validate(); err != nil {
 		return Entry{}, err

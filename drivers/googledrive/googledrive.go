@@ -2,6 +2,7 @@
 package googledrive
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,7 +19,84 @@ import (
 	"github.com/nostalume/mountweave/drivers/internal/httpcontent"
 )
 
-const endpoint = "https://www.googleapis.com/drive/v3"
+// ControlHost is the Google Drive account and file API host.
+const ControlHost = "www.googleapis.com"
+
+// OAuth endpoints and the delegated scope for read-only Drive access.
+const (
+	AuthorizeURL  = "https://accounts.google.com/o/oauth2/v2/auth"
+	TokenURL      = "https://oauth2.googleapis.com/token"
+	ReadOnlyScope = "https://" + ControlHost + "/auth/drive.readonly"
+)
+
+// ParseDesktopOAuthClient reads the credentials of a Google Desktop OAuth app.
+// The file's endpoint fields do not select authorization or token recipients.
+func ParseDesktopOAuthClient(data []byte) (id, secret string, err error) {
+	var doc struct {
+		Installed *struct {
+			ID     string `json:"client_id"`
+			Secret string `json:"client_secret"`
+		} `json:"installed"`
+	}
+	if json.Unmarshal(data, &doc) != nil || doc.Installed == nil || strings.TrimSpace(doc.Installed.ID) == "" {
+		return "", "", core.Fail(core.InvalidRequest, nil)
+	}
+	return doc.Installed.ID, doc.Installed.Secret, nil
+}
+
+const endpoint = "https://" + ControlHost + "/drive/v3"
+
+// Account uses a borrowed authenticated client to return the stable account ID
+// and a display label. The client must authorize requests to ControlHost.
+func Account(ctx context.Context, client *http.Client) (id, label string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	if client == nil {
+		return "", "", core.Fail(core.InvalidRequest, nil)
+	}
+	target := apiURL("/about", url.Values{"fields": {"user(permissionId,emailAddress,displayName)"}})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	clientCopy := httpcontent.IsolatedClient(client)
+	response, err := clientCopy.Do(req)
+	if err != nil {
+		if cause := ctx.Err(); cause != nil {
+			return "", "", cause
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", "", context.DeadlineExceeded
+		}
+		return "", "", core.Fail(core.UpstreamFailure, httpcontent.PrivateIOError(err))
+	}
+	defer func() {
+		closeErr := httpcontent.PrivateIOError(response.Body.Close())
+		if cause := ctx.Err(); cause != nil {
+			id, label, err = "", "", cause
+		}
+		if closeErr != nil {
+			id, label, err = "", "", errors.Join(err, core.Fail(core.UpstreamFailure, closeErr))
+		}
+	}()
+	if response.StatusCode != http.StatusOK {
+		return "", "", core.Fail(core.UpstreamFailure, nil)
+	}
+	data, err := httpcontent.ReadIdentity(response, 64<<10)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "", "", context.DeadlineExceeded
+	}
+	defer clear(data)
+	var about struct {
+		User struct {
+			ID    string `json:"permissionId"`
+			Email string `json:"emailAddress"`
+			Name  string `json:"displayName"`
+		} `json:"user"`
+	}
+	if err != nil || json.Unmarshal(data, &about) != nil || about.User.ID == "" {
+		return "", "", core.Fail(core.InvalidUpstreamResponse, nil)
+	}
+	return about.User.ID, cmp.Or(about.User.Email, about.User.Name, about.User.ID), nil
+}
 
 // Options borrows a prepared authenticated Client and an independent content
 // client. RootID and account-root-relative RootPath are alternative selections;
@@ -72,14 +150,8 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	if o.MaxResponseBytes == 0 {
 		o.MaxResponseBytes = 4 << 20
 	}
-	content := o.ContentClient
-	if content == nil {
-		content = &http.Client{}
-	}
-	d := &Driver{api: *o.Client, content: *content, exports: exports, limit: o.MaxResponseBytes, resolvePages: o.MaxResolvePages}
-	d.api.Jar, d.content.Jar = nil, nil
-	refuse := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	d.api.CheckRedirect, d.content.CheckRedirect = refuse, refuse
+	d := &Driver{api: httpcontent.IsolatedClient(o.Client), content: httpcontent.IsolatedClient(o.ContentClient),
+		exports: exports, limit: o.MaxResponseBytes, resolvePages: o.MaxResolvePages}
 	id := o.RootID
 	if id == "" {
 		id = "root"
@@ -154,7 +226,7 @@ func (d *Driver) do(client *http.Client, req *http.Request, private bool) (*http
 			if errors.As(err, &failure) {
 				err = failure.Err
 			}
-			err = failedEOF(err)
+			err = httpcontent.FailedEOF(err)
 		}
 		if response != nil && response.Body != nil {
 			err = errors.Join(err, d.cleanup.CloseBody(response.Body))
@@ -189,10 +261,10 @@ func (d *Driver) readJSON(response *http.Response, output any) error {
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, d.limit+1))
 	if int64(len(data)) > d.limit {
-		return errors.Join(core.Fail(core.ResponseBudgetExceeded, nil), failedEOF(err))
+		return errors.Join(core.Fail(core.ResponseBudgetExceeded, nil), httpcontent.FailedEOF(err))
 	}
 	if err != nil {
-		return core.Fail(core.InvalidUpstreamResponse, failedEOF(err))
+		return core.Fail(core.InvalidUpstreamResponse, httpcontent.FailedEOF(err))
 	}
 	if err := json.Unmarshal(data, output); err != nil {
 		return core.Fail(core.InvalidUpstreamResponse, err)
@@ -232,34 +304,6 @@ func (d *Driver) responseFailure(response *http.Response, native bool) error {
 		}
 	}
 	return core.Fail(code, errors.Join(fmt.Errorf("Google Drive returned HTTP %d: %s", response.StatusCode, reason), readErr))
-}
-
-// Failed I/O EOF is not successful native enumeration. Rewrite only affected
-// branches, retaining diagnostics, classifications and independent causes.
-func failedEOF(err error) error {
-	if !errors.Is(err, io.EOF) {
-		return err
-	}
-	causes := []error{errors.New(err.Error())}
-	var collect func(error)
-	collect = func(cause error) {
-		if !errors.Is(cause, io.EOF) {
-			causes = append(causes, cause)
-			return
-		}
-		switch failure := cause.(type) {
-		case interface{ Unwrap() []error }:
-			for _, child := range failure.Unwrap() {
-				collect(child)
-			}
-		case interface{ Unwrap() error }:
-			collect(failure.Unwrap())
-		default:
-			causes = append(causes, io.ErrUnexpectedEOF)
-		}
-	}
-	collect(err)
-	return core.Fail(core.CodeOf(err), errors.Join(causes...))
 }
 
 // Close retries retained short-response cleanup after Core has canceled and

@@ -5,8 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -361,15 +359,7 @@ func (h *Handler) content(w http.ResponseWriter, r *http.Request, id string, pri
 	}
 	contentHeaders(w, opened.Entry.Name, opened.Length)
 	httpwire.EvidenceHeaders(w, opened.Entry.Evidence)
-	status := http.StatusOK
-	if opened.Range != nil {
-		status = http.StatusPartialContent
-		actual := opened.Range
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", actual.Start, actual.End, actual.Total))
-	}
-	w.WriteHeader(status)
-	_, copyErr := io.Copy(w, opened.Body)
-	closeErr := opened.Body.Close()
+	copyErr, closeErr := httpwire.WriteBody(w, opened)
 	err = errors.Join(copyErr, closeErr)
 	if err != nil {
 		if h.options.OnStreamError != nil {
@@ -382,9 +372,7 @@ func (h *Handler) content(w http.ResponseWriter, r *http.Request, id string, pri
 func contentHeaders(w http.ResponseWriter, name string, length *int64) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
-	if length != nil {
-		w.Header().Set("Content-Length", strconv.FormatInt(*length, 10))
-	}
+	httpwire.LengthHeader(w.Header(), length)
 }
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	data, err := json.Marshal(value)
@@ -408,9 +396,8 @@ func writeProblem(w http.ResponseWriter, r *http.Request, id string, err error, 
 		return
 	}
 	status, code := problemStatus(err)
-	var e *core.Error
-	if status == 416 && errors.As(err, &e) && e.Total != nil {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", *e.Total))
+	if status == http.StatusRequestedRangeNotSatisfiable {
+		httpwire.RangeErrorHeader(w.Header(), err)
 	}
 	writeStatusProblem(w, r, id, status, string(code), effect)
 }

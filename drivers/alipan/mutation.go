@@ -16,10 +16,7 @@ func (d *Driver) destination(ctx context.Context, p string) (parent nativeFile, 
 		err = core.Fail(core.InvalidRequest, nil)
 		return
 	}
-	parent, err = d.resolve(ctx, path.Dir(p))
-	if err == nil && parent.Type != "folder" {
-		err = core.Fail(core.NotDirectory, nil)
-	}
+	parent, err = d.resolveFolder(ctx, path.Dir(p))
 	name = path.Base(p)
 	return
 }
@@ -32,6 +29,21 @@ func (d *Driver) mutate(ctx context.Context, route string, input, out any) (core
 	d.mu.Unlock()
 	if cleanup != nil {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.UpstreamFailure, cleanup)
+	}
+	if d.website != nil {
+		var op string
+		switch route {
+		case "/adrive/v1.0/openFile/create":
+			op = "create"
+		case "/adrive/v1.0/openFile/complete":
+			op = "complete"
+		default:
+			return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+		}
+		if err := d.website.request(ctx, op, input, out); err != nil {
+			return core.Change{Effect: core.Unknown}, err
+		}
+		return core.Change{Effect: core.Applied}, nil
 	}
 	effect, err := d.call(ctx, route, input, out, false)
 	return core.Change{Effect: effect}, errors.Join(err, ctx.Err())
@@ -85,21 +97,38 @@ func (d *Driver) Mkdir(ctx context.Context, pAddress core.NativeAddress) (core.C
 	if err != nil {
 		return unchanged, err
 	}
-	if _, exists, err := d.child(ctx, parent.ID, name); err != nil {
-		return unchanged, err
-	} else if exists {
-		return unchanged, core.Fail(core.AlreadyExists, nil)
+	if d.website == nil {
+		if _, exists, err := d.child(ctx, parent.ID, name); err != nil {
+			return unchanged, err
+		} else if exists {
+			return unchanged, core.Fail(core.AlreadyExists, nil)
+		}
 	}
 	_, change, err := d.createEntry(ctx, parent.ID, name, "folder", nil, nil)
 	return change, err
 }
+func (d *Driver) RemoveWithDisposition(ctx context.Context, address core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
+	if d.website != nil || options.Disposition != core.RemoveTrash || !options.When.Empty() ||
+		(options.Target != "" && options.Target != core.RemoveNonDirectory) {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
+	return d.removeFile(ctx, address, "/adrive/v1.0/openFile/recyclebin/trash")
+}
+
 func (d *Driver) Remove(ctx context.Context, pAddress core.NativeAddress, policies ...core.RemoveOptions) (core.Change, error) {
 	if len(policies) > 1 {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.InvalidRequest, nil)
 	}
-	if len(policies) == 1 && (!policies[0].When.Empty() || policies[0].Target != "") {
-		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	if len(policies) == 1 {
+		o := policies[0]
+		if o.Disposition != "" || !o.When.Empty() || o.Target != "" && (d.website == nil || o.Target != core.RemoveNonDirectory) {
+			return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+		}
 	}
+	return d.removeFile(ctx, pAddress, openDeleteRoute)
+}
+
+func (d *Driver) removeFile(ctx context.Context, pAddress core.NativeAddress, openRoute string) (core.Change, error) {
 	if pAddress.Namespace() != core.TreeNamespace {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
 	}
@@ -115,10 +144,11 @@ func (d *Driver) Remove(ctx context.Context, pAddress core.NativeAddress, polici
 	}
 	// No native empty-directory condition is supplied; a prior listing cannot
 	// establish that condition against concurrent child creation.
+	// The native mutation addresses the admitted file by ID, preserving its type.
 	if f.Type != "file" {
 		return unchanged, core.Fail(core.UnsupportedOperation, nil)
 	}
-	return d.deleteEntry(ctx, f.ID)
+	return d.removeEntry(ctx, f.ID, openRoute)
 }
 func (d *Driver) Relocate(ctx context.Context, sourceAddress, targetAddress core.NativeAddress, policies ...core.MoveOptions) (core.Change, error) {
 	if len(policies) > 1 {
@@ -183,4 +213,5 @@ func (d *Driver) Relocate(ctx context.Context, sourceAddress, targetAddress core
 
 var _ core.DirectoryMaker = (*Driver)(nil)
 var _ core.Remover = (*Driver)(nil)
+var _ core.DispositionRemover = (*Driver)(nil)
 var _ core.Relocator = (*Driver)(nil)

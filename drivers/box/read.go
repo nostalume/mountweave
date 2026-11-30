@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,34 +18,34 @@ type item struct {
 	ID, Name, Type string
 	Size           *int64
 	Modified       *time.Time `json:"modified_at"`
+	Deleted        *time.Time `json:"trashed_at"`
 	Parent         *struct{ ID, Type string }
 	meta           core.Metadata
 }
 
 type listing struct {
 	d      *Driver
-	parent string
-	marker string
-	seen   map[string]struct{}
-	done   bool
+	parent string // Empty selects the account recycle bin.
+	tokens childscan.PageTokens
 }
 
 func (s *listing) next(ctx context.Context) ([]item, error) {
-	if s.done {
+	if s.tokens.Done {
 		return nil, io.EOF
 	}
-	q := url.Values{
-		"usemarker": {"true"}, "limit": {"100"},
-		"fields": {"id,type,name,parent,size,modified_at"},
+	parent, fields := s.parent, "id,type,name,parent,size,modified_at"
+	if parent == "" {
+		parent, fields = "trash", "id,type,name,size,trashed_at"
 	}
-	if s.marker != "" {
-		q.Set("marker", s.marker)
+	q := url.Values{"usemarker": {"true"}, "limit": {"100"}, "fields": {fields}}
+	if s.tokens.Current != "" {
+		q.Set("marker", s.tokens.Current)
 	}
 	var page struct {
 		Entries []item
 		Next    string `json:"next_marker"`
 	}
-	if err := s.d.getJSON(ctx, folderURL(s.parent)+"/items?"+q.Encode(), &page); err != nil {
+	if err := s.d.getJSON(ctx, folderURL(parent)+"/items?"+q.Encode(), &page); err != nil {
 		return nil, err
 	}
 	if page.Entries == nil {
@@ -55,7 +54,7 @@ func (s *listing) next(ctx context.Context) ([]item, error) {
 	for k := range page.Entries {
 		f := &page.Entries[k]
 		if !core.ValidName(f.ID) || f.Type == "folder" && (f.ID == "0" || f.ID == s.parent) ||
-			f.Parent != nil && (f.Parent.ID != s.parent || f.Parent.Type != "folder") {
+			s.parent != "" && f.Parent != nil && (f.Parent.ID != s.parent || f.Parent.Type != "folder") {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("Box page contains an invalid child identity"))
 		}
 		if !core.ValidName(f.Name) {
@@ -74,47 +73,26 @@ func (s *listing) next(ctx context.Context) ([]item, error) {
 		default:
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("Box page contains an unknown item type"))
 		}
+		if s.parent == "" && f.Deleted != nil {
+			f.meta.Recycle = &core.RecycleInfo{DeletedAt: f.Deleted}
+		}
 	}
-	if page.Next == "" {
-		s.done, s.seen = true, nil
-		return page.Entries, io.EOF
-	}
-	if _, repeated := s.seen[page.Next]; repeated {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("Box repeated a page marker"))
-	}
-	if s.seen == nil {
-		s.seen = make(map[string]struct{})
-	}
-	s.seen[page.Next] = struct{}{}
-	s.marker = page.Next
-	return page.Entries, nil
+	return childscan.TokenPage(&s.tokens, page.Next, page.Entries, "Box repeated a page marker")
 }
 
 func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (item, error) {
 	if err := d.check(ctx, address); err != nil {
 		return item{}, err
 	}
-	current := item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}
-	if address.Value() == "/" {
-		return current, nil
-	}
-	for _, name := range strings.Split(address.Value()[1:], "/") {
-		if current.meta.Kind != core.Directory {
+	return childscan.Resolve(ctx, address.Value(), item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}, func(ctx context.Context, parent item, name string) (item, error) {
+		if parent.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		scan := listing{d: d, parent: current.ID}
-		found, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) (string, string) {
-			return f.Type + ":" + f.ID, f.Name
+		scan := listing{d: d, parent: parent.ID}
+		return childscan.Find(ctx, name, scan.next, func(f item) ([2]string, string) {
+			return [2]string{f.Type, f.ID}, f.Name
 		})
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = found
-	}
-	return current, nil
+	})
 }
 
 func (d *Driver) Stat(ctx context.Context, a core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
@@ -142,8 +120,23 @@ func (d *Driver) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterat
 	if f.meta.Kind != core.Directory {
 		return nil, core.Fail(core.NotDirectory, nil)
 	}
+	return (listing{d: d, parent: f.ID}).iterator(ctx), nil
+}
+
+// EnumerateTrash opens the account recycle bin when the account root is mounted.
+func (d *Driver) EnumerateTrash(ctx context.Context, a core.NativeAddress) (core.Iterator, error) {
+	if err := d.check(ctx, a); err != nil {
+		return nil, err
+	}
+	if d.root != "0" || a.Value() != "/" {
+		return nil, core.Fail(core.UnsupportedOperation, nil)
+	}
+	return (listing{d: d}).iterator(ctx), nil
+}
+
+func (s listing) iterator(ctx context.Context) *iterator {
 	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	return &iterator{scan: listing{d: d, parent: f.ID}, life: life, cancel: cancel}, nil
+	return &iterator{scan: s, life: life, cancel: cancel}
 }
 
 type iterator struct {
@@ -156,23 +149,7 @@ type iterator struct {
 func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.life.Err() != nil {
-		return nil, io.ErrClosedPipe
-	}
-	if n < 1 {
-		return nil, core.Fail(core.InvalidRequest, nil)
-	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(i.life, cancel)
-	defer cancel()
-	defer stop()
-	items, err := i.scan.next(call)
-	if cause := call.Err(); cause != nil {
-		if err == io.EOF {
-			err = nil
-		}
-		return nil, errors.Join(cause, err)
-	}
+	items, err := childscan.ReadPage(ctx, i.life, n, i.scan.next)
 	if err != nil && err != io.EOF {
 		return nil, err
 	}
@@ -186,7 +163,7 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 func (i *iterator) Close() error {
 	i.cancel()
 	i.mu.Lock()
-	i.scan.seen = nil
+	i.scan.tokens = childscan.PageTokens{}
 	i.mu.Unlock()
 	return nil
 }

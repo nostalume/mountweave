@@ -141,10 +141,7 @@ func (c *Core) openUse(ctx context.Context, p Principal, u *use, options OpenOpt
 	}
 	if options.Mode == LiveEdit {
 		if err = u.changeTarget(); err == nil && options.Read {
-			err = c.authorizeChecked(ctx, p, ReadAction, u.address())
-			if err == nil {
-				err = c.authorizeBinding(ctx, p, ReadAction, u.location)
-			}
+			err = c.authorizeResolved(ctx, p, ReadAction, u.address(), u.location)
 		}
 		if err != nil {
 			u.release()
@@ -235,17 +232,10 @@ func (c *Core) adoptOpened(u *use, p Principal, options OpenOptions, opened Open
 	b.mu.Lock()
 	b.stop = context.AfterFunc(u.ctx, func() { _ = b.Close() })
 	b.mu.Unlock()
-	var length *int64
-	if opened.Length != nil {
-		n := *opened.Length
-		length = &n
-	}
-	var actual *ContentRange
-	if opened.Range != nil {
-		r := *opened.Range
-		actual = &r
-	}
-	return Content{Change: opened.Change, Entry: entry, Body: b, Length: length, Range: actual}, nil
+	return Content{
+		Change: opened.Change, Entry: entry, Body: b,
+		Length: copyPointer(opened.Length), Range: copyPointer(opened.Range),
+	}, nil
 }
 
 type openedResources struct{ body, file io.Closer }

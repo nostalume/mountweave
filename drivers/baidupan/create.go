@@ -1,13 +1,10 @@
 package baidupan
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
-	"mime/multipart"
 	"net/http"
 	"net/url"
 	"path"
@@ -41,7 +38,7 @@ func (d *Driver) Create(ctx context.Context, p core.NativeAddress, input io.Read
 			}
 		}
 	}
-	full, err := d.address(p)
+	full, err := rootedPath(d.root, p)
 	if err != nil {
 		return result, err
 	}
@@ -64,7 +61,7 @@ func (d *Driver) Create(ctx context.Context, p core.NativeAddress, input io.Read
 	defer body.Finish()
 	target.Path = "/rest/2.0/pcs/file"
 	target.RawQuery = url.Values{"method": {"upload"}, "ondup": {"fail"}, "path": {full}, "access_token": {token}}.Encode()
-	request, err := multipartRequest(ctx, target, path.Base(full), body, length)
+	request, err := upload.MultipartRequest(ctx, target.String(), nil, "file", path.Base(full), body, length)
 	if err != nil {
 		return result, core.Fail(core.InvalidRequest, privateError(err, token))
 	}
@@ -144,37 +141,6 @@ func (d *Driver) writeReply(response *http.Response, token string, xpan bool) ([
 		return nil, 0, core.Fail(core.InvalidUpstreamResponse, errors.New("native response omitted errno"))
 	}
 	return data, 0, nil
-}
-
-// multipartRequest buffers the framing and borrows the payload as a single body.
-func multipartRequest(ctx context.Context, target *url.URL, name string, body io.ReadCloser, length *int64) (*http.Request, error) {
-	var framing bytes.Buffer
-	writer := multipart.NewWriter(&framing)
-	if _, err := writer.CreateFormFile("file", name); err != nil {
-		return nil, err
-	}
-	prefix := framing.Len()
-	if err := writer.Close(); err != nil {
-		return nil, err
-	}
-	frame := framing.Bytes()
-	payload := struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(frame[:prefix]), body, bytes.NewReader(frame[prefix:])), body}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), payload)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	req.ContentLength = -1
-	if length != nil {
-		if *length > math.MaxInt64-int64(len(frame)) {
-			return nil, core.Fail(core.CapacityExceeded, nil)
-		}
-		req.ContentLength = int64(len(frame)) + *length
-	}
-	return req, nil
 }
 
 // This public routing variant is also used by the official browser client.

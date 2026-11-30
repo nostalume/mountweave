@@ -294,6 +294,19 @@ type ReadSelection struct {
 	Version Version   `json:"version,omitempty"`
 }
 
+// ParseReadSelection accepts the optional selection passed to Stat.
+// Drivers still check the requested version and conditions.
+func ParseReadSelection(selections []ReadSelection) (ReadSelection, error) {
+	switch len(selections) {
+	case 0:
+		return ReadSelection{}, nil
+	case 1:
+		return selections[0], nil
+	default:
+		return ReadSelection{}, Fail(InvalidRequest, nil)
+	}
+}
+
 func (s ReadSelection) Check(e Evidence) error {
 	if s.Version != "" && s.Version != e.Version {
 		return Fail(NotFound, nil)

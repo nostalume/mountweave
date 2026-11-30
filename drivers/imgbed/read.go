@@ -2,8 +2,6 @@ package imgbed
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"net/url"
 	"strings"
 
@@ -89,10 +87,5 @@ func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOpti
 	if err != nil {
 		return core.Opened{}, err
 	}
-	switch response.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		return d.cleanup.OpenBody(response, o.Range, meta.Name)
-	default:
-		return core.Opened{}, errors.Join(responseError(response.StatusCode), d.cleanup.CloseBody(response.Body))
-	}
+	return d.cleanup.OpenDownload(response, o.Range, meta.Name, responseError)
 }

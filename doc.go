@@ -102,6 +102,13 @@
 // invalidated by this coordination. Already-admitted reads may finish with an
 // earlier observation; enumeration is not a snapshot.
 //
+// Core.List with Trash(mount) requires an exact primary tree mount and
+// TrashListAction. This is a separate grant for all historical entries in
+// that mount's recycle bin and is renewed on continuation. Ordinary lists
+// use ListAction. A recycled entry has no live address. Recycle describes any
+// verified historical location and deletion time. Neither selects an item for
+// restoration or permanent removal.
+//
 // Protocol delivery belongs to the packages under protocols/. The JSON HTTP
 // wire contract is maintained by protocols/httpapi and api/openapi.json.
 //
@@ -453,6 +460,13 @@
 // deletion alone is not reported as Applied. Unsupported native modes have no
 // recursive or delayed-success fallback. S3 and Alipan read scopes remain read-only;
 // their default Discovered removal is unsupported. Pool supplies ChildRemover.
+//
+// Core.Remove accepts a disposition for one entry. RemoveTrash requires a
+// confirmed move to the source's Trash. RemovePermanent requests direct removal
+// without a Trash entry and requires PurgeAction. Explicit calls require the
+// optional DispositionRemover and preserve native type and condition constraints.
+// With no disposition, Remove uses the source's ordinary behavior. RemoveTree
+// and protocol removal use that ordinary behavior.
 //
 // Explicit DirectoryRemoveOptions{Scope: Subtree} requires RemoveTreeAction on
 // the target, including its physical alias target. That grant authorizes subtree

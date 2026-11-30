@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,18 @@ import (
 )
 
 const Endpoint = "https://openapi.alipan.com"
+
+// WriteScope grants write access to files on Aliyun Drive.
+const WriteScope = "file:all:write"
+
+// AuthorizationScopes selects the required scopes for the requested file access.
+func AuthorizationScopes(write bool) []string {
+	scopes := []string{"user:base", "file:all:read"}
+	if write {
+		scopes = append(scopes, WriteScope)
+	}
+	return scopes
+}
 
 // Options selects a drive and either a prepared RootID or a drive-relative
 // RootPath. New and Open validate settings before using runtime resources.
@@ -77,11 +90,13 @@ func (o Options) Validate() error {
 type Driver struct {
 	opts         Options
 	client       *http.Client
+	proof        *credential.Token
 	closed       atomic.Bool
 	mu           sync.Mutex
 	failedBodies []io.Closer
 	closeErr     error
 	buffer       *upload.Budget
+	website      *Website
 }
 
 // New constructs a prepared root without network I/O. Only success transfers
@@ -93,18 +108,18 @@ func New(opts Options) (*Driver, error) {
 	if opts.RootPath != "" {
 		return nil, core.Fail(core.InvalidRequest, errors.New("root path resolution requires Open with a context"))
 	}
-	return newDriver(opts)
+	return newDriver(opts, nil)
 }
 
-func newDriver(opts Options) (*Driver, error) {
+func newDriver(opts Options, proof *credential.Token) (*Driver, error) {
 	if opts.Endpoint == "" {
 		opts.Endpoint = Endpoint
 	}
-	if opts.Client == nil || opts.Credentials == nil {
+	if opts.Client == nil || opts.Credentials == nil && proof == nil {
 		return nil, errors.New("a client and credential owner are required")
 	}
-	d := &Driver{opts: opts, client: isolatedClient(opts.Client)}
-	if opts.PartSize != 0 {
+	d := &Driver{opts: opts, client: isolatedClient(opts.Client), proof: proof}
+	if proof == nil && opts.PartSize != 0 {
 		var err error
 		d.buffer, err = upload.New(opts.MaxBufferedBytes, opts.PartConcurrency)
 		if err != nil {
@@ -120,6 +135,10 @@ func newDriver(opts Options) (*Driver, error) {
 // with the caller.
 // Failed results refuse operations but retain any resources needing cleanup.
 func Open(ctx context.Context, opts Options) (*Driver, error) {
+	return openDriver(ctx, opts, nil)
+}
+
+func openDriver(ctx context.Context, opts Options, proof *credential.Token) (*Driver, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -130,14 +149,11 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 	if rootPath != "" {
 		opts.RootID, opts.RootPath = "root", ""
 	}
-	d, err := newDriver(opts)
+	d, err := newDriver(opts, proof)
 	if err != nil || rootPath == "" {
 		return d, err
 	}
-	root, err := d.resolve(ctx, rootPath)
-	if err == nil && root.Type != "folder" {
-		err = core.Fail(core.NotDirectory, nil)
-	}
+	root, err := d.resolveFolder(ctx, rootPath)
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -148,10 +164,34 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 	d.opts.RootID = root.ID
 	return d, nil
 }
+
+// VerifyRoot proves that the newly authorized account can list the selected
+// root. It uses the issued access token once per native request and borrows an
+// optional HTTP client. The caller retains the authorization and owns storage.
+func (a Authorization) VerifyRoot(ctx context.Context, opts Options) error {
+	if !a.Drives.HasDrive(opts.DriveID) || opts.PartSize > 0 && !slices.Contains(a.Scopes, WriteScope) {
+		return ErrAuthorizationScope
+	}
+	if opts.Endpoint != "" && opts.Endpoint != Endpoint {
+		return core.Fail(core.InvalidRequest, errors.New("authorization verification requires the official API origin"))
+	}
+	if opts.Client == nil {
+		opts.Client = &http.Client{}
+	}
+	opts.Credentials = nil
+	proof := credential.Token{Access: a.Token.Access, ExpiresAt: a.Token.ExpiresAt}
+	driver, err := openDriver(ctx, opts, &proof)
+	if driver == nil {
+		return err
+	}
+	if err == nil {
+		_, _, err = driver.page(ctx, driver.opts.RootID, "", 1)
+	}
+	return errors.Join(err, driver.Close())
+}
+
 func isolatedClient(client *http.Client) *http.Client {
-	copy := *client
-	copy.Jar = nil
-	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	copy := httpcontent.IsolatedClient(client)
 	return &copy
 }
 func validEndpoint(endpoint string) error {
@@ -163,7 +203,12 @@ func validEndpoint(endpoint string) error {
 }
 func (d *Driver) Close() error {
 	d.closed.Store(true)
-	err := d.opts.Credentials.Close()
+	var err error
+	if d.website != nil {
+		err = d.website.Release()
+	} else if d.opts.Credentials != nil {
+		err = d.opts.Credentials.Close()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	failed := d.failedBodies
@@ -229,7 +274,13 @@ type nativePage struct {
 
 func (d *Driver) page(ctx context.Context, parent, marker string, n int) ([]nativeFile, string, error) {
 	var out nativePage
-	err := d.post(ctx, "/adrive/v1.0/openFile/list", map[string]any{"drive_id": d.opts.DriveID, "parent_file_id": parent, "marker": marker, "limit": n}, &out)
+	input := map[string]any{"drive_id": d.opts.DriveID, "parent_file_id": parent, "marker": marker, "limit": n}
+	var err error
+	if d.website != nil {
+		err = d.website.request(ctx, "page", input, &out)
+	} else {
+		err = d.post(ctx, "/adrive/v1.0/openFile/list", input, &out)
+	}
 	if err != nil {
 		return nil, "", pageFailure(err)
 	}
@@ -338,7 +389,16 @@ func (d *Driver) Stat(ctx context.Context, pAddress core.NativeAddress, selectio
 		return core.Metadata{}, err
 	}
 	if p == "/" {
-		return core.Metadata{Kind: core.Directory}, nil
+		if d.website == nil || d.opts.RootID == "root" {
+			return core.Metadata{Kind: core.Directory}, nil
+		}
+		f, err = d.websiteFile(ctx, d.opts.RootID)
+		if err != nil {
+			return core.Metadata{}, err
+		}
+		if f.Type != "folder" {
+			return core.Metadata{}, core.Fail(core.NotDirectory, nil)
+		}
 	}
 	return f.metadata(), nil
 }
@@ -346,16 +406,29 @@ func (d *Driver) Enumerate(ctx context.Context, pAddress core.NativeQuery) (core
 	if pAddress.Address().Namespace() != core.TreeNamespace || pAddress.Delimiter() != "" || pAddress.StartAfter() != "" {
 		return nil, core.Fail(core.UnsupportedOperation, nil)
 	}
-	p := pAddress.Address().Value()
-
-	f, err := d.resolve(ctx, p)
+	f, err := d.resolveFolder(ctx, pAddress.Address().Value())
 	if err != nil {
 		return nil, err
 	}
-	if f.Type != "folder" {
-		return nil, core.Fail(core.NotDirectory, nil)
-	}
 	return &iterator{driver: d, parent: f.ID}, nil
+}
+
+func (d *Driver) resolveFolder(ctx context.Context, p string) (nativeFile, error) {
+	f, err := d.resolve(ctx, p)
+	if err == nil && f.Type != "folder" {
+		err = core.Fail(core.NotDirectory, nil)
+	}
+	return f, err
+}
+
+type entryRef struct {
+	id              string
+	size            *int64
+	regular, frozen bool
+}
+
+func (f nativeFile) reference() entryRef {
+	return entryRef{id: f.ID, size: f.Size, regular: f.Type == "file", frozen: f.PunishFlag == 2}
 }
 
 type iterator struct {
@@ -364,10 +437,10 @@ type iterator struct {
 	checkpoint     string
 	pages          uint64
 	done, closed   bool
-	files          map[string]nativeFile
+	children       map[string]entryRef
 }
 
-func (i *iterator) Close() error { i.closed = true; i.files = nil; return nil }
+func (i *iterator) Close() error { i.closed = true; i.children = nil; return nil }
 func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	batch, err := i.next(ctx, n)
 	if err != nil && err != io.EOF {
@@ -403,15 +476,15 @@ func (i *iterator) next(ctx context.Context, n int) ([]nativeFile, error) {
 	if next != "" && next == i.checkpoint {
 		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("native continuation cycle"))
 	}
-	if i.files != nil {
+	if i.children != nil {
 		for _, f := range batch {
-			if previous, exists := i.files[f.Name]; exists {
-				if previous.ID == f.ID {
+			if previous, exists := i.children[f.Name]; exists {
+				if previous.id == f.ID {
 					return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("native child identity repeated"))
 				}
 				return nil, core.Fail(core.PathAmbiguous, nil)
 			}
-			i.files[f.Name] = f
+			i.children[f.Name] = f.reference()
 		}
 	}
 	i.marker, i.done = next, next == ""
@@ -488,12 +561,23 @@ func (d *Driver) call(ctx context.Context, route string, input, out any, replay 
 	if err != nil {
 		return core.Unchanged, err
 	}
-	access, err := d.opts.Credentials.Access(ctx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	var access string
+	if d.proof != nil {
+		if err := ctx.Err(); err != nil {
 			return core.Unchanged, err
 		}
-		return core.Unchanged, core.Fail(core.UpstreamAccessDenied, err)
+		if d.proof.Access == "" || !time.Now().Before(d.proof.ExpiresAt) {
+			return core.Unchanged, core.Fail(core.UpstreamAccessDenied, nil)
+		}
+		access = d.proof.Access
+	} else {
+		access, err = d.opts.Credentials.Access(ctx)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return core.Unchanged, err
+			}
+			return core.Unchanged, core.Fail(core.UpstreamAccessDenied, err)
+		}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(d.opts.Endpoint, "/")+route, bytes.NewReader(payload))
@@ -528,6 +612,9 @@ func (d *Driver) call(ctx context.Context, route string, input, out any, replay 
 			return effect, errors.Join(statusError(response.StatusCode, failure.Code, decodeErr), closeErr)
 		}
 		if attempt == 0 && (failure.Code == "AccessTokenExpired" || failure.Code == "AccessTokenInvalid") {
+			if d.proof != nil {
+				return effect, core.Fail(core.UpstreamAccessDenied, errors.Join(decodeErr, ctx.Err()))
+			}
 			access, err = d.opts.Credentials.Reject(ctx, access)
 			if err != nil {
 				return core.Unchanged, core.Fail(core.UpstreamAccessDenied, err)
@@ -567,30 +654,37 @@ func (d *Driver) Open(ctx context.Context, pAddress core.NativeAddress, options 
 	if err := options.Selection.Check(core.Evidence{}); err != nil {
 		return core.Opened{}, err
 	}
-	return d.openFile(ctx, f, options.Range)
+	return d.openFile(ctx, f.Name, f.reference(), options.Range)
 }
 
-func (d *Driver) openFile(ctx context.Context, f nativeFile, wanted *core.Range) (core.Opened, error) {
+func (d *Driver) openFile(ctx context.Context, name string, ref entryRef, wanted *core.Range) (core.Opened, error) {
 	if err := d.admit(ctx, "/"); err != nil {
 		return core.Opened{}, err
 	}
-	if f.Type != "file" {
-		return core.Opened{}, core.Fail(core.NotFile, nil)
-	}
 	// A frozen file's grant can point to a notice instead of the original bytes.
-	if f.PunishFlag == 2 {
+	if ref.frozen {
 		return core.Opened{}, core.Fail(core.UpstreamAccessDenied, errors.New("Aliyun Drive file is frozen"))
 	}
 	var link struct {
 		URL    string `json:"url"`
 		Method string `json:"method"`
 	}
-	if err := d.post(ctx, "/adrive/v1.0/openFile/getDownloadUrl", map[string]string{"drive_id": d.opts.DriveID, "file_id": f.ID}, &link); err != nil {
+	input := map[string]string{"drive_id": d.opts.DriveID, "file_id": ref.id}
+	var err error
+	if d.website != nil {
+		err = d.website.request(ctx, "download", input, &link)
+	} else {
+		err = d.post(ctx, "/adrive/v1.0/openFile/getDownloadUrl", input, &link)
+	}
+	if err != nil {
 		return core.Opened{}, err
 	}
 	u, err := url.Parse(link.URL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" || link.Method != "GET" {
 		return core.Opened{}, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid download target"))
+	}
+	if d.website != nil && !httpcontent.IsHTTPS(u) {
+		return core.Opened{}, core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	// This is a fresh request: provider bearer credentials never reach a download origin.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -598,6 +692,10 @@ func (d *Driver) openFile(ctx context.Context, f nativeFile, wanted *core.Range)
 		return core.Opened{}, core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	req.Header.Set("Accept-Encoding", "identity")
+	if d.website != nil {
+		// Website download grants can sign the public Referer along with the URL.
+		req.Header.Set("Referer", websiteOrigin)
+	}
 	if wanted != nil {
 		req.Header.Set("Range", httpcontent.Header(wanted))
 	}
@@ -609,9 +707,14 @@ func (d *Driver) openFile(ctx context.Context, f nativeFile, wanted *core.Range)
 		return core.Opened{}, httpcontent.UpstreamIOError(err)
 	}
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent && response.StatusCode != http.StatusRequestedRangeNotSatisfiable {
-		return core.Opened{Metadata: core.Metadata{Name: f.Name, Kind: core.File}, Body: response.Body}, statusError(response.StatusCode, "", nil)
+		return core.Opened{Metadata: core.Metadata{Name: name, Kind: core.File}, Body: response.Body}, statusError(response.StatusCode, "", nil)
 	}
-	opened, err := httpcontent.Open(response, wanted)
-	opened.Metadata.Name = f.Name
+	var opened core.Opened
+	if d.website != nil && ref.size != nil {
+		opened, err = httpcontent.OpenSized(response, wanted, *ref.size)
+	} else {
+		opened, err = httpcontent.Open(response, wanted)
+	}
+	opened.Metadata.Name = name
 	return opened, err
 }

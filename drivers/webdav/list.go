@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/drivers/internal/httpcontent"
 )
 
 const properties = `<propfind xmlns="DAV:"><prop><resourcetype/><getcontentlength/><getlastmodified/><getetag/></prop></propfind>`
@@ -133,7 +134,7 @@ func (i *iterator) closeResponse() error {
 		return nil
 	}
 	if err := i.response.Body.Close(); err != nil {
-		return unexpectedEOF(err)
+		return httpcontent.FailedEOF(err)
 	}
 	i.response, i.reader, i.decoder = nil, nil, nil
 	i.current = nil
@@ -146,7 +147,7 @@ func (i *iterator) token(allowEOF bool) (xml.Token, error) {
 		return nil, core.Fail(core.ResponseBudgetExceeded, nil)
 	}
 	if err != nil && (!allowEOF || err != io.EOF) {
-		return nil, core.Fail(core.InvalidUpstreamResponse, unexpectedEOF(err))
+		return nil, core.Fail(core.InvalidUpstreamResponse, httpcontent.FailedEOF(err))
 	}
 	return token, err
 }
@@ -170,7 +171,7 @@ func (i *iterator) fetch() error {
 	i.response = response
 	i.current = response.Request.URL
 	if response.StatusCode != http.StatusMultiStatus {
-		return statusError("PROPFIND", response.StatusCode)
+		return responseError(response)
 	}
 	next, err := nextLink(response.Header)
 	if err != nil {
@@ -292,7 +293,7 @@ func (i *iterator) Next(ctx context.Context, n int) (items []core.Metadata, err 
 				return nil, core.Fail(core.ResponseBudgetExceeded, nil)
 			}
 			if failure != nil {
-				return nil, core.Fail(core.InvalidUpstreamResponse, unexpectedEOF(failure))
+				return nil, core.Fail(core.InvalidUpstreamResponse, httpcontent.FailedEOF(failure))
 			}
 			if len(item.Hrefs) != 1 {
 				return nil, core.Fail(core.InvalidUpstreamResponse, nil)

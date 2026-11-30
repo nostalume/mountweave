@@ -84,13 +84,5 @@ func (c *Core) Close(ctx context.Context) error {
 			return errors.Join(result, ctx.Err())
 		}
 	}
-	for _, s := range sessions {
-		select {
-		case <-s.cleaned:
-			result = errors.Join(result, s.cleanupError())
-		case <-ctx.Done():
-			return errors.Join(result, ctx.Err())
-		}
-	}
-	return result
+	return waitForCursors(ctx, sessions, result)
 }

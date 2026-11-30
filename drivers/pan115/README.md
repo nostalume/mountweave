@@ -1,4 +1,4 @@
-# 115 Open source
+# 115 source
 
 This optional Go 1.24 module connects ordinary, unencrypted 115 Open account
 files to Mountweave. It uses the standard library and existing Core APIs.
@@ -65,13 +65,22 @@ of an empty directory. Constructor observations do not become a permanent
 permission or encryption cache. Hidden/invalid parent state and malformed page
 bounds are reported without pretending that enumeration ended normally.
 
+The 115 Open account root and a website account root with a recycle-list
+session support read-only recycle-bin browsing with
+`Core.List` and the `Trash` query. A row whose original parent ID is the
+account root reports its original location. Other rows keep their name and
+type with an unknown original location. The native deletion-time field has
+no documented format, so the Driver leaves it absent. Mounts selecting a
+subdirectory return unsupported for this query. The website uses the verified
+recycle page and its native offset, page size, and count. [Open recycle list](https://open.115.com/doc/115开放平台/API列表/文件管理/回收站列表.md?raw=true) · [Website recycle bin](https://f.115.com/storage/recyclebin)
+
 ## Credentials and resource ownership
 
-`Client` is required and borrowed. Its transport authenticates only requests to
-`https://proapi.115.com`; the host owns authorization, token rotation and atomic
-credential persistence. The official refresh protocol rotates access and refresh
-tokens together and requires one refresh owner per authorization. This Driver
-does not introduce another token store, login flow or automatic retry loop.
+Supply a borrowed `Client` with its own authentication, or an `AccessToken`
+callback. The Driver uses the callback only for control requests to
+`https://proapi.115.com`. The host owns authorization, rotation and atomic
+credential persistence. The official refresh protocol rotates both tokens
+together and requires one refresh owner per authorization.
 
 `ContentClient` is independently borrowed and defaults to a fresh client, not a
 copy of the authenticated transport. The constructor rejects using the control
@@ -115,3 +124,22 @@ Official references: [listing](https://open.115.com/doc/115开放平台/API列�
 [token rotation](https://open.115.com/doc/115开放平台/接入指南/接入授权/刷新access_token.md?raw=true).
 The native path endpoint is not substituted for ID-rooted exact traversal without
 proof of equivalent root selection and ambiguity behavior.
+
+## Website connection
+
+`OpenWebsite` takes an authenticated `WebsiteSession`, the selected account
+and root, and a release callback. The optional `cdp` module binds to a tab
+from a dedicated browser. The host owns interactive sign-in and the browser
+profile. The Driver checks the account and native root at construction and
+takes ownership of the release callback on success.
+
+The CDP adapter supports `List`, `Stat`, sequential `Open`, and `Remove` for
+one regular file. Reads retain one verified native page and stream the
+attachment from the related tab. The session stays leased until the body
+closes. The host retires the mount to release the browser.
+
+Removal uses the ordinary recycle request for the verified native file ID.
+The adapter sends it once and checks fresh source pages for that ID before
+reporting success. A lost or unconfirmed result retains an unknown effect.
+Directory and conditional removal, rename, move and byte ranges remain
+unsupported in the website connection.

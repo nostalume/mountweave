@@ -10,13 +10,16 @@ type Principal string
 type Action string
 
 const (
-	StatAction       Action = "stat"
-	ListAction       Action = "list"
-	ReadAction       Action = "read"
-	CreateAction     Action = "create"
-	WriteAction      Action = "write" // Explicit create-or-replace permission.
-	RemoveAction     Action = "remove"
-	RemoveTreeAction Action = "remove_tree" // Grants deletion and traversal of a whole subtree.
+	StatAction        Action = "stat"
+	ListAction        Action = "list"
+	TrashListAction   Action = "trash_list" // Grants all historical names in this mount's recycle bin.
+	ReadAction        Action = "read"
+	CreateAction      Action = "create"
+	CreateChildAction Action = "create_child" // Grants creation of a new direct child under this directory.
+	WriteAction       Action = "write"        // Explicit create-or-replace permission.
+	RemoveAction      Action = "remove"
+	PurgeAction       Action = "purge"       // Explicit permanent removal of one entry.
+	RemoveTreeAction  Action = "remove_tree" // Grants deletion and traversal of a whole subtree.
 )
 
 type Authorizer func(context.Context, Principal, Action, Address) error
@@ -69,6 +72,13 @@ func (c *Core) authorizeBinding(ctx context.Context, p Principal, action Action,
 		}
 	}
 	return ctx.Err()
+}
+
+func (c *Core) authorizeResolved(ctx context.Context, p Principal, action Action, target Address, at *location) error {
+	if err := c.authorizeChecked(ctx, p, action, target); err != nil {
+		return err
+	}
+	return c.authorizeBinding(ctx, p, action, at)
 }
 
 func (c *Core) admit(ctx context.Context, p Principal, action Action, target Address, lifetime ...context.Context) (*use, []string, error) {
@@ -171,10 +181,7 @@ func changeUse(u *use, err error) (*use, error) {
 // Preflight renews authority without borrowing resources. Execution still owns
 // its admission, using exactly this captured location.
 func (c *Core) preflightAt(ctx context.Context, p Principal, action Action, at *location) error {
-	if err := c.authorizeChecked(ctx, p, action, at.address()); err != nil {
-		return err
-	}
-	if err := c.authorizeBinding(ctx, p, action, at); err != nil {
+	if err := c.authorizeResolved(ctx, p, action, at.address(), at); err != nil {
 		return err
 	}
 	c.mu.Lock()

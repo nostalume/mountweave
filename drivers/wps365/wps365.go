@@ -53,14 +53,9 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	if o.MaxResponseBytes == 0 {
 		o.MaxResponseBytes = 4 << 20
 	}
-	d := &Driver{drive: o.DriveID, root: o.RootID, api: *o.Client, limit: o.MaxResponseBytes,
+	d := &Driver{drive: o.DriveID, root: o.RootID, limit: o.MaxResponseBytes,
+		api: httpcontent.IsolatedClient(o.Client), content: httpcontent.IsolatedClient(o.ContentClient),
 		allowMkdir: o.AllowMkdir, allowRemove: o.AllowRemove}
-	if o.ContentClient != nil {
-		d.content = *o.ContentClient
-	}
-	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	d.api.Jar, d.content.Jar = nil, nil
-	d.api.CheckRedirect, d.content.CheckRedirect = noRedirect, noRedirect
 	if err := d.checkRoot(ctx); err != nil {
 		d.closed.Store(true)
 		return d, err
@@ -193,12 +188,9 @@ func (d *Driver) Close() error {
 }
 
 func (d *Driver) Stat(ctx context.Context, p core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
-	if len(selections) > 1 {
-		return core.Metadata{}, core.Fail(core.InvalidRequest, nil)
-	}
-	var selection core.ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
+	selection, selectionErr := core.ParseReadSelection(selections)
+	if selectionErr != nil {
+		return core.Metadata{}, selectionErr
 	}
 	if selection.Version != "" {
 		return core.Metadata{}, core.Fail(core.UnsupportedOperation, nil)
@@ -253,7 +245,7 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, o core.OpenOpti
 		return core.Opened{}, err
 	}
 	u, err := url.Parse(download.URL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
+	if err != nil || !httpcontent.IsHTTPS(u) {
 		return core.Opened{}, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid WPS download address"))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -268,12 +260,9 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, o core.OpenOpti
 	if err != nil {
 		return core.Opened{}, errors.Join(exchangeFailure(httpcontent.PrivateIOError(err)), ctx.Err())
 	}
-	switch response.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		return d.cleanup.OpenBody(response, o.Range, file.Name)
-	default:
-		return core.Opened{}, errors.Join(upstream(response.StatusCode, 0), d.cleanup.CloseBody(response.Body))
-	}
+	return d.cleanup.OpenDownload(response, o.Range, file.Name, func(status int) error {
+		return upstream(status, 0)
+	})
 }
 
 var _ core.Driver = (*Driver)(nil)

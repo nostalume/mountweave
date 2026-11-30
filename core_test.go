@@ -3,6 +3,7 @@ package core_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -44,12 +45,17 @@ func closeCore(t *testing.T, c *core.Core) {
 		t.Error(err)
 	}
 }
-func mountLocal(t *testing.T, c *core.Core, root string) *core.Mount {
+func newLocal(t *testing.T, root string, opts ...local.Options) *local.Driver {
 	t.Helper()
-	d, err := local.New(root)
+	d, err := local.New(root, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return d
+}
+func mountLocal(t *testing.T, c *core.Core, root string) *core.Mount {
+	t.Helper()
+	d := newLocal(t, root)
 	m, err := c.Install("/files", d)
 	if err != nil {
 		_ = d.Close()
@@ -79,12 +85,12 @@ func write(t *testing.T, dir, name string, data []byte) {
 }
 
 func TestPaths(t *testing.T) {
-	for _, p := range []string{"", "relative", "//a", "/a/", "/a//b", "/.", "/a/..", "/a\\b", "/a\x00b", "/a\x7fb", "/\xff", strings.Repeat("/x", 65), "/" + strings.Repeat("x", 4096)} {
+	for _, p := range []string{"", "relative", "//a", "/a/", "/a//b", "/.", "/a/..", "/a\\b", "/a\x00b", "/a\x7fb", "/\xff", "/\xef\xbf", strings.Repeat("/x", 65), "/" + strings.Repeat("x", 4096)} {
 		if core.ValidatePath(p) == nil {
 			t.Errorf("accepted %q", p)
 		}
 	}
-	for _, p := range []string{"/", "/a", "/space % + &", "/utf8-\u6d4b\u8bd5-\U0001f680", "/literal%2e%2e"} {
+	for _, p := range []string{"/", "/a", "/space % + &", "/utf8-\u6d4b\u8bd5-\U0001f680", "/literal%2e%2e", "/\ufffd"} {
 		if err := core.ValidatePath(p); err != nil {
 			t.Errorf("rejected %q: %v", p, err)
 		}
@@ -789,6 +795,115 @@ func (i *controlledIterator) Close() error {
 	}
 	return i.closeErr
 }
+
+type recycleDriver struct {
+	fakeDriver
+	opened int
+	items  []core.Metadata
+	iter   *controlledIterator
+}
+
+func (d *recycleDriver) EnumerateTrash(_ context.Context, p core.NativeAddress) (core.Iterator, error) {
+	if p != core.NativePath("/") {
+		return nil, errors.New("expected native root")
+	}
+	d.opened++
+	d.iter = &controlledIterator{next: func(context.Context, int) ([]core.Metadata, error) {
+		return d.items, io.EOF
+	}}
+	return d.iter, nil
+}
+
+func TestRecycleListUsesRootGrantAndExistingCursor(t *testing.T) {
+	ctx := context.Background()
+	grant := false
+	c := newCore(t, core.Options{Authorize: func(_ context.Context, _ core.Principal, action core.Action, _ core.Address) error {
+		if action == core.TrashListAction && !grant {
+			return errors.New("no recycle list grant")
+		}
+		return nil
+	}})
+	defer closeCore(t, c)
+	deleted := time.Date(2026, time.November, 29, 12, 0, 0, 0, time.FixedZone("east", 8*3600))
+	d := &recycleDriver{items: []core.Metadata{
+		{Name: "item", Kind: core.Directory, Evidence: core.Evidence{Validator: core.Validator{Tag: `"live"`}}},
+		{Name: "item", Kind: core.File, Recycle: &core.RecycleInfo{OriginalPath: "/old/item", DeletedAt: &deleted}},
+	}}
+	m, err := c.Install("/cloud/files", d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.stat = func(context.Context, string) (core.Metadata, error) { return core.Metadata{Kind: core.Directory}, nil }
+	if err := c.BindAlias(ctx, "/alias", m, "/"); err != nil {
+		t.Fatal(err)
+	}
+
+	root := core.Path("/cloud/files")
+	req := core.ListRequest{Query: core.Trash(root), Limit: 1, CursorTTL: time.Minute}
+	_, err = c.List(ctx, "alice", req)
+	code(t, err, core.PermissionDenied)
+	grant = true
+	for _, path := range []string{"/", "/cloud", "/cloud/files/old", "/alias"} {
+		_, err = c.List(ctx, "alice", core.ListRequest{Query: core.Trash(core.Path(path)), CursorTTL: time.Minute})
+		code(t, err, core.InvalidRequest)
+	}
+	if d.opened != 0 {
+		t.Fatal("recycle bin opened before scope and permission checks")
+	}
+	first, err := c.List(ctx, "alice", req)
+	if err != nil || len(first.Items) != 1 || first.Items[0].Name != "item" || first.Items[0].Address != (core.Address{}) ||
+		first.Items[0].Kind != core.Directory || first.Items[0].Recycle != nil || first.Items[0].Evidence != (core.Evidence{}) || first.NextCursor == nil {
+		t.Fatal(first, err)
+	}
+	req.Cursor = *first.NextCursor
+	wrong := req
+	wrong.Query = core.Children(root)
+	_, err = c.List(ctx, "alice", wrong)
+	code(t, err, core.CursorUnavailable)
+	_, err = c.List(ctx, "bob", req)
+	code(t, err, core.CursorUnavailable)
+	grant = false
+	_, err = c.List(ctx, "alice", req)
+	code(t, err, core.PermissionDenied)
+	grant = true
+	second, err := c.List(ctx, "alice", req)
+	if err != nil || len(second.Items) != 1 || second.Items[0].Name != "item" || second.Items[0].Address != (core.Address{}) ||
+		second.Items[0].Kind != core.File || second.Items[0].Recycle == nil || second.NextCursor != nil ||
+		d.opened != 1 || d.iter.calls.Load() != 1 || d.iter.closed.Load() != 1 {
+		t.Fatal(second, err)
+	}
+	info := second.Items[0].Recycle
+	if info.OriginalPath != "/cloud/files/old/item" || info.DeletedAt == nil || *info.DeletedAt != deleted.UTC() {
+		t.Fatal(info)
+	}
+	encoded, err := json.Marshal(second.Items[0])
+	if err != nil || bytes.Contains(encoded, []byte(`"address"`)) ||
+		!bytes.Contains(encoded, []byte(`"original_path":"/cloud/files/old/item"`)) {
+		t.Fatalf("unexpected recycled entry JSON: %s %v", encoded, err)
+	}
+	info.OriginalPath = "/tampered"
+	*info.DeletedAt = time.Time{}
+	replay, err := c.List(ctx, "alice", req)
+	if err != nil || replay.Items[0].Recycle.OriginalPath != "/cloud/files/old/item" || *replay.Items[0].Recycle.DeletedAt != deleted.UTC() {
+		t.Fatal(replay, err)
+	}
+	grant = false
+	_, err = c.List(ctx, "alice", req)
+	code(t, err, core.PermissionDenied)
+	grant = true
+	req.Cursor = ""
+	invalidTime := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, info := range []core.RecycleInfo{
+		{OriginalPath: "/old/../item"},
+		{OriginalPath: "/old/different"},
+		{DeletedAt: &invalidTime},
+	} {
+		d.items = []core.Metadata{{Name: "item", Kind: core.File, Recycle: &info}}
+		_, err = c.List(ctx, "alice", req)
+		code(t, err, core.InvalidUpstreamResponse)
+	}
+}
+
 func TestCursorDoesNotFreeUnacknowledgedClose(t *testing.T) {
 	for _, trigger := range []string{"request", "mutation", "close-failure"} {
 		t.Run(trigger, func(t *testing.T) {

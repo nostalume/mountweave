@@ -15,19 +15,6 @@ import (
 	"github.com/nostalume/mountweave/drivers/internal/upload"
 )
 
-func inputError(err error) error {
-	switch {
-	case errors.Is(err, upload.ErrCapacity):
-		return core.Fail(core.CapacityExceeded, err)
-	case errors.Is(err, upload.ErrSize):
-		return core.Fail(core.InvalidRequest, err)
-	case errors.Is(err, upload.ErrRead):
-		return core.Fail(core.InvalidUpstreamResponse, err)
-	default:
-		return err
-	}
-}
-
 // Create borrows known-length input synchronously. Native preparation creates
 // a placeholder; only Cloudreve's successful callback confirms publication.
 // It is not FilePublisher: incomplete input can already have a visible effect.
@@ -101,7 +88,7 @@ func (a *writeAttempt) empty(ctx context.Context) (core.Change, error) {
 		err = upload.ReadExact(ctx, a.input, nil)
 	}
 	if err != nil {
-		return result, inputError(err)
+		return result, upload.InputError(err)
 	}
 	if err := a.begin(ctx); err != nil {
 		return result, err
@@ -236,7 +223,7 @@ func (a *writeAttempt) Deliver(ctx context.Context) (upload.Delivery, error) {
 	}
 	lease, e := d.buffer.Acquire(ctx, a.native.Size, 1)
 	if e != nil {
-		return delivery, inputError(e)
+		return delivery, upload.InputError(e)
 	}
 	defer lease.Release()
 	options := onedrive.Options{Client: d.content, Attempts: d.opts.RangeAttempts, MaxResponseBytes: d.opts.MaxResponseBytes, CloseBody: d.closeBody, Replayable: a.continuation != nil, Resume: a.resume}
@@ -257,7 +244,7 @@ func (a *writeAttempt) Deliver(ctx context.Context) (upload.Delivery, error) {
 			e = errors.Join(e, d.closeBody(response.Body))
 		}
 	}
-	return delivery, inputError(e)
+	return delivery, upload.InputError(e)
 }
 
 func (a *writeAttempt) confirm(ctx context.Context) (core.Change, error) {

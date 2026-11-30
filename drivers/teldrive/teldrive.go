@@ -57,9 +57,7 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	if o.MaxResponseBytes == 0 {
 		o.MaxResponseBytes = 4 << 20
 	}
-	d := &Driver{base: "https://" + u.Host + "/api/v1/files", limit: o.MaxResponseBytes, client: *o.Client}
-	d.client.Jar = nil
-	d.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	d := &Driver{base: "https://" + u.Host + "/api/v1/files", limit: o.MaxResponseBytes, client: httpcontent.IsolatedClient(o.Client)}
 	var root item
 	switch {
 	case rootID != "":

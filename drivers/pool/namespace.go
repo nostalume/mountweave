@@ -238,6 +238,15 @@ func unlink(tx *bolt.Tx, parent, name string, options core.RemoveOptions) error 
 	}
 	return tx.Bucket(entriesKey).Delete(key)
 }
+
+func (d *Driver) RemoveWithDisposition(ctx context.Context, target core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
+	if options.Disposition != core.RemovePermanent {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
+	options.Disposition = ""
+	return d.Remove(ctx, target, options)
+}
+
 func (d *Driver) Remove(ctx context.Context, pAddress core.NativeAddress, policies ...core.RemoveOptions) (core.Change, error) {
 	if len(policies) > 1 {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.InvalidRequest, nil)
@@ -245,6 +254,9 @@ func (d *Driver) Remove(ctx context.Context, pAddress core.NativeAddress, polici
 	var policy core.RemoveOptions
 	if len(policies) == 1 {
 		policy = policies[0]
+	}
+	if policy.Disposition != "" {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
 	}
 	if policy.Target != "" && policy.Target != core.RemoveNonDirectory && policy.Target != core.RemoveEmptyDirectory {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.InvalidRequest, nil)
@@ -521,11 +533,23 @@ func (i *iterator) RemoveChild(ctx context.Context, name string, options core.Re
 	if i.closed || !core.ValidName(name) || (options.Target != "" && options.Target != core.RemoveNonDirectory && options.Target != core.RemoveEmptyDirectory) {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.InvalidRequest, nil)
 	}
+	if options.Disposition != "" {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
 	if err := options.When.ForDomain("pool-generation"); err != nil {
 		return core.Change{Effect: core.Unchanged}, err
 	}
 	return i.op.d.commit(ctx, func(tx *bolt.Tx) error { return unlink(tx, i.parent, name, options) })
 }
+
+func (i *iterator) RemoveChildWithDisposition(ctx context.Context, name string, options core.RemoveOptions) (core.Change, error) {
+	if options.Disposition != core.RemovePermanent {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
+	options.Disposition = ""
+	return i.RemoveChild(ctx, name, options)
+}
+
 func (i *iterator) Close() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -539,6 +563,7 @@ func (i *iterator) Close() error {
 
 var _ core.DirectoryMaker = (*Driver)(nil)
 var _ core.Remover = (*Driver)(nil)
+var _ core.DispositionRemover = (*Driver)(nil)
 var _ core.Relocator = (*Driver)(nil)
 var _ core.DirectoryReader = (*Driver)(nil)
 var _ core.ChildRemover = (*iterator)(nil)

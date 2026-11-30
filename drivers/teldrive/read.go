@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -195,10 +194,5 @@ func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOpti
 	if err != nil {
 		return core.Opened{}, err
 	}
-	switch resp.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		return d.cleanup.OpenBody(resp, o.Range, f.Name)
-	default:
-		return core.Opened{}, errors.Join(responseError(resp.StatusCode), d.cleanup.CloseBody(resp.Body))
-	}
+	return d.cleanup.OpenDownload(resp, o.Range, f.Name, responseError)
 }

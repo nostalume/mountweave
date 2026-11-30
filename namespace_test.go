@@ -10,7 +10,6 @@ import (
 	"time"
 
 	core "github.com/nostalume/mountweave"
-	"github.com/nostalume/mountweave/drivers/local"
 )
 
 func TestVisibleNamespaceOperations(t *testing.T) {
@@ -46,10 +45,7 @@ func TestVisibleNamespaceOperations(t *testing.T) {
 	defer closeCore(t, c)
 	opens := make(map[string]int)
 	install := func(prefix, root string) *core.Mount {
-		d, err := local.New(root)
-		if err != nil {
-			t.Fatal(err)
-		}
+		d := newLocal(t, root)
 		if prefix == "/work/a" {
 			return installCopyMount(t, c, prefix, &removalReader{Driver: d, open: func(ctx context.Context, name string) (core.DirectoryScope, error) {
 				opens[name]++
@@ -204,10 +200,7 @@ func TestVisibleNamespaceOperations(t *testing.T) {
 		return nil
 	}})
 	defer closeCore(t, retiring)
-	d, err := local.New(a)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, a)
 	mount = installCopyMount(t, retiring, "/source", d)
 	selection, err := retiring.Capture(ctx, core.AddressAccess{Address: core.Path("/source/retained"), Write: true})
 	if err != nil {

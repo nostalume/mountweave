@@ -52,7 +52,7 @@ func TestBoxSourceThroughCore(t *testing.T) {
 	}
 	var mode string
 	var broken *retryClose
-	var pages, apiDownloads, bodyRequests int
+	var pages, trashPages, apiDownloads, bodyRequests int
 	started := make(chan struct{}, 1)
 	api := &http.Client{Transport: wire(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Scheme != "https" || r.URL.Host != "api.box.com" || r.Method != http.MethodGet {
@@ -86,6 +86,17 @@ func TestBoxSourceThroughCore(t *testing.T) {
 				return reply(200, `{"entries":[],"next_marker":"last"}`), nil
 			case "last":
 				return reply(200, `{"entries":[],"next_marker":null}`), nil
+			}
+		case "/2.0/folders/trash/items":
+			trashPages++
+			if q.Get("usemarker") != "true" || q.Has("offset") || q.Get("fields") != "id,type,name,size,trashed_at" {
+				return nil, errors.New("invalid recycle marker request")
+			}
+			switch q.Get("marker") {
+			case "":
+				return reply(200, fmt.Sprintf(`{"entries":[{"type":"folder","id":"80","name":"Report 版","trashed_at":null}],"next_marker":%q}`, marker)), nil
+			case marker:
+				return reply(200, `{"entries":[{"type":"file","id":"81","name":"Report 版","size":8,"trashed_at":"2026-11-28T12:13:14-08:00"}],"next_marker":null}`), nil
 			}
 		case "/2.0/files/16/content":
 			apiDownloads++
@@ -138,6 +149,9 @@ func TestBoxSourceThroughCore(t *testing.T) {
 	if err != nil || sub.root != "7" {
 		t.Fatal("explicit root did not bind", err)
 	}
+	if _, err := sub.EnumerateTrash(ctx, core.NativePath("/")); core.CodeOf(err) != core.UnsupportedOperation || trashPages != 0 {
+		t.Fatal("folder mount reached the account recycle bin", err)
+	}
 	if err := sub.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +177,22 @@ func TestBoxSourceThroughCore(t *testing.T) {
 	q.Cursor = *empty.NextCursor
 	if last, err := storage.List(ctx, "u", q); err != nil || len(last.Items) != 0 || last.NextCursor != nil || pages != 3 {
 		t.Fatal("native terminal marker did not end listing", last, err)
+	}
+	trash := core.ListRequest{Query: core.Trash(core.Path("/box")), Limit: 1, CursorTTL: time.Minute}
+	first, err = storage.List(ctx, "u", trash)
+	if err != nil || len(first.Items) != 1 || first.Items[0].Kind != core.Directory || first.Items[0].Recycle != nil || first.NextCursor == nil || trashPages != 1 {
+		t.Fatal("unexpected first recycle page", first, err)
+	}
+	trash.Cursor = *first.NextCursor
+	last, err := storage.List(ctx, "u", trash)
+	if err != nil || len(last.Items) != 1 || last.NextCursor != nil || trashPages != 2 {
+		t.Fatal("unexpected final recycle page", last, err)
+	}
+	recycled := last.Items[0]
+	if recycled.Name != first.Items[0].Name || recycled.Kind != core.File || recycled.Address != (core.Address{}) ||
+		recycled.Recycle == nil || recycled.Recycle.OriginalPath != "" || recycled.Recycle.DeletedAt == nil ||
+		recycled.Recycle.DeletedAt.Format(time.RFC3339) != "2026-11-28T20:13:14Z" {
+		t.Fatal("unexpected recycle projection", recycled)
 	}
 	filePath := core.Path("/box/Team/Report 版")
 	for _, failure := range []struct {

@@ -150,9 +150,14 @@ func supportsNamespace(d Driver, n Namespace) bool {
 type Query struct {
 	address          Address
 	delimiter, after string
+	trash            bool
 }
 
 func Children(address Address) Query { return Query{address: address} }
+
+// Trash lists historical entries from the recycle bin of an exact primary
+// tree mount. Each entry can carry historical information in Entry.Recycle.
+func Trash(mount Address) Query { return Query{address: mount, trash: true} }
 
 func Keys(space, prefix, delimiter string) Query {
 	return Query{address: Prefix(space, prefix), delimiter: delimiter}
@@ -167,6 +172,9 @@ func (q Query) Delimiter() string { return q.delimiter }
 func (q Query) StartAfter() string { return q.after }
 
 func (q Query) validate() error {
+	if q.trash && q.address.namespace != TreeNamespace {
+		return Fail(InvalidRequest, nil)
+	}
 	if q.address.namespace == TreeNamespace {
 		if q.delimiter != "" || q.after != "" {
 			return Fail(InvalidRequest, nil)
@@ -217,20 +225,18 @@ type KeyProjection interface {
 }
 
 func ValidatePath(p string) error {
-	if p == "" || len(p) > MaxPathBytes || !utf8.ValidString(p) || p[0] != '/' {
+	if p == "" || len(p) > MaxPathBytes || p[0] != '/' {
 		return Fail(InvalidPath, nil)
 	}
 	if p == "/" {
 		return nil
 	}
-	parts := strings.Split(p[1:], "/")
-	if len(parts) > MaxPathSegments {
-		return Fail(InvalidPath, nil)
-	}
-	for _, part := range parts {
-		if !ValidName(part) {
+	remaining := MaxPathSegments
+	for part := range strings.SplitSeq(p[1:], "/") {
+		if remaining == 0 || !ValidName(part) {
 			return Fail(InvalidPath, nil)
 		}
+		remaining--
 	}
 	return nil
 }
@@ -239,15 +245,19 @@ func ValidName(s string) bool {
 	if s == "" || s == "." || s == ".." || !utf8.ValidString(s) {
 		return false
 	}
-	for _, r := range s {
-		if r == '/' || r == '\\' || r < 32 || r == 127 {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '/' || c == '\\' || c < 32 || c == 127 {
 			return false
 		}
 	}
 	return true
 }
 
-func Within(p, root string) bool { return root == "/" || p == root || strings.HasPrefix(p, root+"/") }
+func Within(p, root string) bool {
+	return root == "/" || p == root ||
+		len(p) > len(root) && p[len(root)] == '/' && strings.HasPrefix(p, root)
+}
 
 func childPath(parent, name string) string {
 	if parent == "/" {

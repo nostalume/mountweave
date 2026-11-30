@@ -62,11 +62,8 @@ func (d *Driver) createParts(ctx context.Context, dir, name string, source core.
 	if err != nil {
 		return result, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := d.active(ctx); err != nil {
 		return result, err
-	}
-	if d.closed.Load() {
-		return result, core.Fail(core.MountUnavailable, nil)
 	}
 	result.Effect = core.Unknown
 	var session partSession
@@ -159,7 +156,8 @@ func (d *Driver) sendParts(ctx context.Context, source core.Replayable, name str
 		defer input.Close()
 		digest := md5.Sum(part)
 		fields := [][2]string{{"preuploadID", session.ID}, {"sliceNo", strconv.Itoa(index)}, {"sliceMD5", hex.EncodeToString(digest[:])}}
-		req, err := multipartRequest(call, target, fields, "slice", name, int64(len(part)), input)
+		size := int64(len(part))
+		req, err := upload.MultipartRequest(call, target, fields, "slice", name, input, &size)
 		if err != nil {
 			return core.Fail(core.InvalidRequest, err)
 		}
@@ -216,11 +214,8 @@ func (d *Driver) finishParts(ctx context.Context, base, sessionID string) (core.
 	route := complete
 	var unconfirmed, cleanup error
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := d.active(ctx); err != nil {
 			return result, errors.Join(unconfirmed, cleanup, err)
-		}
-		if d.closed.Load() {
-			return result, errors.Join(unconfirmed, cleanup, core.Fail(core.MountUnavailable, nil))
 		}
 		req, err := controlPost(ctx, route, fields)
 		if err != nil {

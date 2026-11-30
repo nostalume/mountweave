@@ -66,17 +66,7 @@ func assemble(root string) (*core.Core, http.Handler, error) {
 		_ = d.Close()
 		return nil, nil, err
 	}
-	h, err := httpapi.New(c, httpapi.Options{Authenticate: func(ctx context.Context, token string) (core.Principal, error) {
-		switch token {
-		case "read-token":
-			return "reader", nil
-		case "write-token":
-			return "writer", nil
-		case "denied-token":
-			return "denied", nil
-		}
-		return "", errors.New("invalid token")
-	}, CursorTTL: time.Minute})
+	h, err := httpapi.New(c, httpapi.Options{Authenticate: identity, CursorTTL: time.Minute})
 	return c, h, err
 }
 func request(t *testing.T, h http.Handler, method, target, token string, headers map[string]string, bodies ...io.Reader) *httptest.ResponseRecorder {
@@ -106,15 +96,9 @@ func TestAuthenticationAndWireContract(t *testing.T) {
 	}{{"GET", "/api/v1/info", "", 401, "unauthenticated"}, {"GET", fsURL("/files/data.bin"), "invalid", 401, "unauthenticated"}, {"GET", fsURL("/files/data.bin"), "denied-token", 403, "permission_denied"}, {"POST", fsURL("/files/data.bin"), "read-token", 405, "invalid_request"}, {"GET", fsURL("/files/missing"), "read-token", 404, "not_found"}, {"GET", fsURL("/files"), "read-token", 409, "not_file"}, {"GET", "/api/v1/info?unknown=1", "read-token", 400, "invalid_request"}, {"GET", "/api/v1/fs/entry?path=%2Ffiles&path=%2F", "read-token", 400, "invalid_request"}, {"GET", fsURL("/files/../data.bin"), "read-token", 400, "invalid_path"}}
 	for _, tt := range tests {
 		w := request(t, h, tt.method, tt.target, tt.token, nil)
-		if w.Code != tt.status {
-			t.Fatalf("%s: status %d body %s", tt.target, w.Code, w.Body.String())
-		}
-		var p map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil {
-			t.Fatal(err)
-		}
+		p := wire(t, w, tt.status)
 		if p["code"] != tt.code || p["status"] != float64(tt.status) || p["request_id"] == "" {
-			t.Fatal(p)
+			t.Fatal(tt.target, p)
 		}
 		if strings.Contains(w.Body.String(), "data.bin") || strings.Contains(w.Body.String(), tt.token) && tt.token != "" {
 			t.Fatal("diagnostic leak")
@@ -414,15 +398,8 @@ func TestMutationWireAndExistingReaderCompatibility(t *testing.T) {
 	}
 	check := func(w *httptest.ResponseRecorder, status int, effect, code string) {
 		t.Helper()
-		var value map[string]any
-		if err := json.Unmarshal(w.Body.Bytes(), &value); err != nil {
-			t.Fatal(err, w.Body.String())
-		}
-		if w.Code != status || value["effect"] != effect {
-			t.Fatal(w.Code, value)
-		}
-		if code != "" && value["code"] != code {
-			t.Fatal(value)
+		if value := wire(t, w, status); value["effect"] != effect || code != "" && value["code"] != code {
+			t.Fatalf("wanted effect %q and code %q, got %v", effect, code, value)
 		}
 	}
 	input := strings.NewReader("unread")
@@ -506,15 +483,14 @@ func TestMutationProblemPreservesAppliedEffect(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := request(t, h, "POST", "/api/v1/fs/directories?path=%2Freceipt%2Fnew", "write-token", nil)
-	var problem map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || w.Code != 502 || problem["effect"] != "applied" {
-		t.Fatal(w.Code, problem, err)
+	if problem := wire(t, w, 502); problem["effect"] != "applied" {
+		t.Fatal(problem)
 	}
 	if strings.Contains(w.Body.String(), "private-provider") {
 		t.Fatal("provider cause leaked")
 	}
 	w = request(t, h, "PUT", fsURL("/receipt/new"), "write-token", map[string]string{"If-None-Match": "*"}, strings.NewReader(""))
-	if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || w.Code != 409 || problem["effect"] != "applied" {
-		t.Fatal("confirmed effect misreported as a failed precondition", w.Code, problem, err)
+	if problem := wire(t, w, 409); problem["effect"] != "applied" {
+		t.Fatal("confirmed effect misreported as a failed precondition", problem)
 	}
 }

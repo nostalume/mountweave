@@ -9,6 +9,8 @@ import (
 	core "github.com/nostalume/mountweave"
 )
 
+const openDeleteRoute = "/adrive/v1.0/openFile/delete"
+
 // RemoveSubtree deletes the captured native directory ID and confirms its task.
 // This is whole-subtree authority, including names absent from client listings.
 func (d *Driver) RemoveSubtree(ctx context.Context, pAddress core.NativeAddress, limits core.TreeOptions) (core.Change, error) {
@@ -21,23 +23,23 @@ func (d *Driver) RemoveSubtree(ctx context.Context, pAddress core.NativeAddress,
 	if p == "/" || limits.MaxEntries <= 0 || limits.MaxPlanBytes <= 0 || limits.Concurrency < 0 {
 		return unchanged, core.Fail(core.InvalidRequest, nil)
 	}
-	f, err := d.resolve(ctx, p)
+	f, err := d.resolveFolder(ctx, p)
 	if err != nil {
 		return unchanged, err
 	}
-	if f.Type != "folder" {
-		return unchanged, core.Fail(core.NotDirectory, nil)
-	}
-	return d.deleteEntry(ctx, f.ID)
+	return d.removeEntry(ctx, f.ID, openDeleteRoute)
 }
 
-func (d *Driver) deleteEntry(ctx context.Context, id string) (core.Change, error) {
+func (d *Driver) removeEntry(ctx context.Context, id, openRoute string) (core.Change, error) {
+	if d.website != nil {
+		return d.websiteTrash(ctx, id)
+	}
 	var out struct {
 		Drive string `json:"drive_id"`
 		ID    string `json:"file_id"`
 		Async string `json:"async_task_id"`
 	}
-	change, err := d.mutate(ctx, "/adrive/v1.0/openFile/delete", map[string]string{"drive_id": d.opts.DriveID, "file_id": id}, &out)
+	change, err := d.mutate(ctx, openRoute, map[string]string{"drive_id": d.opts.DriveID, "file_id": id}, &out)
 	if change.Effect != core.Applied {
 		return change, err
 	}

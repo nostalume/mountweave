@@ -92,10 +92,7 @@ func (f *BoundFile) begin(ctx context.Context, action Action) (context.Context, 
 		return nil, nil, io.ErrClosedPipe
 	}
 	c := f.use.mount.core
-	err = c.authorizeChecked(call, f.principal, action, f.use.address())
-	if err == nil {
-		err = c.authorizeBinding(call, f.principal, action, f.use.location)
-	}
+	err = c.authorizeResolved(call, f.principal, action, f.use.address(), f.use.location)
 	if err == nil {
 		c.mu.Lock()
 		valid := c.validAtLocked(f.use.location)

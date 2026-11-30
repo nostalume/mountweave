@@ -93,7 +93,10 @@ func (i *iterator) next(ctx context.Context) ([]entry, error) {
 	}
 	expected := i.dir.Key
 	if expected == "" {
-		expected = i.d.root
+		expected = i.d.tokenRoot
+		if expected == "" {
+			expected = i.observedKey
+		}
 	}
 	if !validKey(result.Key) || expected != "" && !strings.EqualFold(result.Key, expected) {
 		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("Weiyun did not confirm the selected directory"))
@@ -172,21 +175,21 @@ func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (entry
 	if err := core.ValidatePath(address.Value()); err != nil {
 		return entry{}, "", err
 	}
-	current := entry{m: core.Metadata{Kind: core.Directory}}
-	var parent string
+	current := entry{id: d.root.Key, m: core.Metadata{Kind: core.Directory}}
+	parent := d.root.ParentKey
 	if address.Value() == "/" {
 		return current, parent, nil
 	}
-	for _, name := range strings.Split(address.Value()[1:], "/") {
+	for name := range strings.SplitSeq(address.Value()[1:], "/") {
 		if current.m.Kind != core.Directory {
 			return entry{}, "", core.Fail(core.NotDirectory, nil)
 		}
 		scan := iterator{d: d, dir: directory{current.id, parent}}
-		found, exists, err := childscan.Unique(ctx, name, scan.next, func(f entry) (string, string) {
+		found, exists, err := childscan.Unique(ctx, name, scan.next, func(f entry) ([2]string, string) {
 			if f.m.Kind == core.Directory {
-				return "d:" + strings.ToLower(f.id), f.m.Name
+				return [2]string{string(core.Directory), strings.ToLower(f.id)}, f.m.Name
 			}
-			return "f:" + f.id, f.m.Name
+			return [2]string{string(core.File), f.id}, f.m.Name
 		})
 		if err != nil {
 			return entry{}, "", err
@@ -292,7 +295,7 @@ func (d *Driver) Open(ctx context.Context, address core.NativeAddress, o core.Op
 			return nil, err
 		}
 		u, err := url.Parse(raw)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
+		if err != nil || !httpcontent.IsHTTPS(u) {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Weiyun download URL"))
 		}
 		host := strings.ToLower(u.Hostname())

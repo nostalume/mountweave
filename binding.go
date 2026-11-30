@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"path"
 	"sort"
 	"strings"
@@ -159,16 +158,7 @@ func (c *Core) UnbindAlias(ctx context.Context, prefix string) error {
 	for _, s := range cursors {
 		s.invalidate()
 	}
-	var err error
-	for _, s := range cursors {
-		select {
-		case <-s.cleaned:
-			err = errors.Join(err, s.cleanupError())
-		case <-ctx.Done():
-			return errors.Join(err, ctx.Err())
-		}
-	}
-	return err
+	return waitForCursors(ctx, cursors, nil)
 }
 
 func (c *Core) locationLocked(target string) *location {
@@ -200,32 +190,26 @@ func (c *Core) captureChecked(ctx context.Context, target Address) *location {
 	return at
 }
 
-// resolveLocked reads the live namespace. Selected requests use their own map.
+// resolveLocked reads the live namespace after the Core's closed check.
 func (c *Core) resolveLocked(p string) (*location, []string, error) {
-	if c.closed {
-		return nil, nil, Fail(MountUnavailable, nil)
-	}
 	if at := c.locationLocked(p); at != nil {
 		if at.mount.retiring {
 			return nil, nil, Fail(MountUnavailable, nil)
 		}
 		return at, nil, nil
 	}
+	prefix := p
+	if p != "/" {
+		prefix += "/"
+	}
 	names := make(map[string]bool)
 	for root, b := range c.bindings {
-		if !b.active || b.mount.retiring {
+		rest, ok := strings.CutPrefix(root, prefix)
+		if !b.active || b.mount.retiring || !ok || rest == "" {
 			continue
 		}
-		prefix := p
-		if prefix != "/" {
-			prefix += "/"
-		}
-		if strings.HasPrefix(root, prefix) {
-			rest := strings.TrimPrefix(root, prefix)
-			if rest != "" {
-				names[strings.SplitN(rest, "/", 2)[0]] = true
-			}
-		}
+		child, _, _ := strings.Cut(rest, "/")
+		names[child] = true
 	}
 	if p != "/" && len(names) == 0 {
 		return nil, nil, Fail(NotFound, nil)

@@ -174,7 +174,7 @@ func (d *directory) scan(options TreeOptions, visit func(Metadata) error) error 
 			if bytes > options.MaxPlanBytes {
 				return Fail(CapacityExceeded, nil)
 			}
-			if _, err := project(Path(joinPath(target, "/"+meta.Name)), meta); err != nil {
+			if _, err := validateMetadata(meta, false, false); err != nil {
 				return err
 			}
 			if visit != nil {

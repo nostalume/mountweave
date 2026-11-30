@@ -153,12 +153,9 @@ func leaf(rel string) string {
 	return path.Base(rel)
 }
 func (d *Driver) Stat(ctx context.Context, relAddress core.NativeAddress, selections ...core.ReadSelection) (meta core.Metadata, err error) {
-	if len(selections) > 1 {
-		return meta, core.Fail(core.InvalidRequest, nil)
-	}
-	var selection core.ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
+	selection, selectionErr := core.ParseReadSelection(selections)
+	if selectionErr != nil {
+		return meta, selectionErr
 	}
 	if selection.Version != "" {
 		return meta, core.Fail(core.UnsupportedOperation, nil)

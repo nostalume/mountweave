@@ -21,6 +21,11 @@ type DirectoryRemoveOptions struct {
 	Scope        RemovalScope
 	ContentsOnly bool
 	When         Condition
+	// Disposition is explicit for whole targets only. Trash requires Subtree
+	// and a native directory operation preserving the whole tree. Permanent
+	// uses individually authorized bound removals in Discovered scope, or
+	// requires a native subtree capability and both grants in Subtree scope.
+	Disposition RemoveDisposition
 }
 
 // SubtreeRemover optionally removes a directory and its native descendants.
@@ -64,6 +69,12 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 		result.Change.Effect = treeEffect(result.Items, complete)
 		projectFailures(result.Items)
 	}()
+	recordRoot := func(change Change, err error) (TreeResult, error) {
+		result.Items = []TreeItemResult{{RelativePath: "/", Side: SourceSide, Phase: RemovePhase, Change: change, Err: err}}
+		result.Change.Before = TargetPresent
+		complete = change.Effect == Applied
+		return result, err
+	}
 	if targetAddress.Namespace() != TreeNamespace {
 		return result, Fail(UnsupportedOperation, nil)
 	}
@@ -82,6 +93,21 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 	if policy.Scope != Discovered && policy.Scope != Subtree {
 		return result, Fail(InvalidRequest, nil)
 	}
+	fileAction := RemoveAction
+	switch policy.Disposition {
+	case "":
+	case RemoveTrash:
+		if policy.Scope != Subtree {
+			return result, Fail(UnsupportedOperation, nil)
+		}
+	case RemovePermanent:
+		fileAction = PurgeAction
+	default:
+		return result, Fail(InvalidRequest, nil)
+	}
+	if policy.ContentsOnly && policy.Disposition != "" {
+		return result, Fail(UnsupportedOperation, nil)
+	}
 	if err := policy.When.Validate(); err != nil {
 		return result, err
 	}
@@ -96,20 +122,20 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 	if err != nil {
 		return result, err
 	}
-	action := RemoveAction
-	if policy.Scope == Subtree {
+	action := fileAction
+	if policy.Scope == Subtree && policy.Disposition != RemovePermanent {
 		action = RemoveTreeAction
 	}
 	var root *use
 	var entry Entry
 	if observed == nil {
-		root, entry, err = c.inspectTree(ctx, p, targetAddress, RemoveAction, action, "")
+		root, entry, err = c.inspectTree(ctx, p, targetAddress, fileAction, action, "")
 	} else {
 		entry = *observed
 		if entry.Address != targetAddress {
 			return result, Fail(InvalidRequest, nil)
 		}
-		grant := RemoveAction
+		grant := fileAction
 		if entry.Kind == Directory {
 			grant = action
 		}
@@ -126,11 +152,11 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 			root.release()
 			return result, Fail(NotDirectory, nil)
 		}
-		change, removeErr := c.removeUse(root, RemoveOptions{When: policy.When}, nil)
-		result.Items = []TreeItemResult{{RelativePath: "/", Side: SourceSide, Phase: RemovePhase, Change: change, Err: removeErr}}
-		result.Change.Before = TargetPresent
-		complete = change.Effect == Applied
-		return result, removeErr
+		options := RemoveOptions{When: policy.When, Disposition: policy.Disposition}
+		if options.Disposition != "" {
+			options.Target = RemoveNonDirectory
+		}
+		return recordRoot(c.removeUse(root, options, nil))
 	}
 	if options.MaxEntries <= 0 || options.MaxPlanBytes <= 0 {
 		if root != nil {
@@ -146,6 +172,17 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 			return result, policy.When.Check(Evidence{}, true)
 		}
 		return result, Fail(UnsupportedOperation, nil)
+	}
+	if policy.Scope == Subtree && policy.Disposition != "" {
+		if policy.Disposition == RemovePermanent {
+			// Selection already admitted the purge grant. Native traversal also
+			// requires the whole-tree grant on the same bound directory.
+			if err := c.authorizeResolved(ctx, p, RemoveTreeAction, targetAddress, root.location); err != nil {
+				root.release()
+				return result, err
+			}
+		}
+		return recordRoot(c.removeUse(root, RemoveOptions{Target: RemoveDirectoryTree, Disposition: policy.Disposition}, nil))
 	}
 	var rootAt *location
 	if root != nil {
@@ -197,18 +234,14 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 		return c.finishChange(u, result, err)
 	}
 	if !policy.ContentsOnly && native(rootAt) {
-		change, nativeErr := removeNative(root, Directory)
-		result.Items = []TreeItemResult{{RelativePath: "/", Side: SourceSide, Phase: RemovePhase, Change: change, Err: nativeErr}}
-		result.Change.Before = TargetPresent
-		complete = change.Effect == Applied
-		return result, nativeErr
+		return recordRoot(removeNative(root, Directory))
 	}
 	// A whole-subtree grant covers client traversal and mutations. Each native
 	// step renews the visible request and its real member/primary grant; it never
 	// turns a virtual List grant into authority over another mounted source.
 	begin := func(at *location) (*use, error) {
 		if policy.Scope == Discovered {
-			return c.beginChangeAt(ctx, p, RemoveAction, at)
+			return c.beginChangeAt(ctx, p, fileAction, at)
 		}
 		grant := rootAt
 		if grant == nil {
@@ -217,17 +250,17 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 			}
 			grant = &location{binding: at.binding, path: at.base}
 		}
-		if err := c.authorizeChecked(ctx, p, RemoveTreeAction, Path(grant.visible())); err != nil {
-			return nil, err
-		}
-		if err := c.authorizeBinding(ctx, p, RemoveTreeAction, grant); err != nil {
+		if err := c.authorizeResolved(ctx, p, RemoveTreeAction, Path(grant.visible()), grant); err != nil {
 			return nil, err
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.borrowAtLocked(ctx, at)
 	}
-	openRemoval := func(at *location) (*directory, error) { return openRemovalDirectory(begin(at)) }
+	openRemoval := func(at *location) (*directory, error) {
+		u, err := begin(at)
+		return openRemovalDirectory(u, err, policy.Disposition)
+	}
 	if !policy.ContentsOnly {
 		parent, openErr := openRemoval(rootAt)
 		if openErr != nil {
@@ -256,10 +289,8 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 		if err != nil {
 			return nil, err
 		}
-		if !native(at) {
-			if _, ok := dir.native.(ChildRemover); !ok {
-				return nil, errors.Join(Fail(UnsupportedOperation, nil), dir.close())
-			}
+		if !native(at) && !dir.supportsChildRemoval(policy.Disposition) {
+			return nil, errors.Join(Fail(UnsupportedOperation, nil), dir.close())
 		}
 		return dir, nil
 	}
@@ -268,7 +299,7 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 			return nil
 		}
 		if policy.Scope == Discovered {
-			return c.preflightAt(ctx, p, RemoveAction, at)
+			return c.preflightAt(ctx, p, fileAction, at)
 		}
 		if native(at) && kind == File {
 			if _, ok := at.mount.driver.(Remover); !ok {
@@ -343,7 +374,7 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 							if entry.kind == Directory {
 								target = RemoveEmptyDirectory
 							}
-							row.Change, row.Err = scope.removeChild(u, RemoveOptions{Target: target})
+							row.Change, row.Err = scope.removeChild(u, RemoveOptions{Target: target, Disposition: policy.Disposition})
 						}
 					}
 					return row, row.Err
@@ -377,7 +408,7 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 }
 
 // The caller has admitted a child mutation, including opening its parent.
-func openRemovalDirectory(u *use, err error) (*directory, error) {
+func openRemovalDirectory(u *use, err error, disposition RemoveDisposition) (*directory, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -385,7 +416,7 @@ func openRemovalDirectory(u *use, err error) (*directory, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := scope.native.(ChildRemover); !ok {
+	if !scope.supportsChildRemoval(disposition) {
 		return nil, errors.Join(Fail(UnsupportedOperation, nil), scope.close())
 	}
 	return scope, nil

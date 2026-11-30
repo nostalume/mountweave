@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/drivers/internal/httpcontent"
 	"github.com/nostalume/mountweave/drivers/internal/upload"
 )
 
@@ -87,10 +88,8 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 		}
 		parts, _ = upload.New(o.MaxBufferedBytes, 1)
 	}
-	d := &Driver{root: o.RootPath, token: o.AccessToken, client: *o.Client, limit: o.MaxResponseBytes,
+	d := &Driver{root: o.RootPath, token: o.AccessToken, client: httpcontent.IsolatedClient(o.Client), limit: o.MaxResponseBytes,
 		parts: parts, partSize: partSize, maxFileSize: maxFileSize}
-	d.client.Jar = nil
-	d.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	token, err := d.credential(ctx)
 	if err == nil {
 		_, err = d.metadata(ctx, d.root, token, false)

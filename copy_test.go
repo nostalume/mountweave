@@ -108,10 +108,7 @@ func TestCopyLocal(t *testing.T) {
 		return copyPermit(ctx, p, a, core.Path(target))
 	})
 	for _, binding := range []struct{ path, directory string }{{"/from", from}, {"/to", to}} {
-		d, err := local.New(binding.directory, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 32})
-		if err != nil {
-			t.Fatal(err)
-		}
+		d := newLocal(t, binding.directory, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 32})
 		installCopyMount(t, c, binding.path, d)
 	}
 	for name, data := range map[string]string{"a": "complete content", "empty": ""} {
@@ -208,10 +205,7 @@ func TestCopyOpenedLength(t *testing.T) {
 			c := copyCore(t, copyPermit)
 			b := &copyBody{Reader: strings.NewReader("abc")}
 			installCopyMount(t, c, "/from", copySource(b, tc.length))
-			d, err := local.New(directory)
-			if err != nil {
-				t.Fatal(err)
-			}
+			d := newLocal(t, directory)
 			installCopyMount(t, c, "/to", d)
 			change, err := c.Copy(context.Background(), "caller", core.Path("/from/a"), core.Path("/to/new"))
 			if change.Effect != tc.effect || (tc.effect == core.Applied && err != nil) ||

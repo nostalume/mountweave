@@ -145,7 +145,8 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 	}
 	shareURL := opts.ShareURL
 	opts.ShareURL = ""
-	d := &Driver{opts: opts, api: isolatedClient(opts.APIClient), content: isolatedClient(opts.ContentClient),
+	api, content := httpcontent.IsolatedClient(opts.APIClient), httpcontent.IsolatedClient(opts.ContentClient)
+	d := &Driver{opts: opts, api: &api, content: &content,
 		readOnly: shareURL != "", pending: make(map[uint64]pendingUpload)}
 	if shareURL != "" {
 		if d.opts.MaxResponseBytes == 0 {
@@ -202,13 +203,6 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 	}
 	d.root = root
 	return d, nil
-}
-
-func isolatedClient(client *http.Client) *http.Client {
-	copy := *client
-	copy.Jar = nil
-	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &copy
 }
 
 func (d *Driver) apiURL(route string) string { return d.opts.Endpoint + "/v1.0" + route }
@@ -301,6 +295,13 @@ func networkError(err error) error {
 	return core.Fail(core.UpstreamFailure, err)
 }
 
+type graphError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e graphError) Error() string { return fmt.Sprintf("Graph %s: %s", e.Code, e.Message) }
+
 // responseFailure keeps a recoverable remote failure separate from cleanup,
 // which cannot be erased by successfully retrying the native operation.
 func (d *Driver) responseFailure(response *http.Response) (failure, cleanup error) {
@@ -308,15 +309,12 @@ func (d *Driver) responseFailure(response *http.Response) (failure, cleanup erro
 		return statusError(response.StatusCode), d.closeBody(response.Body)
 	}
 	var native struct {
-		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
+		Error graphError `json:"error"`
 	}
 	_, decodeErr := decodeJSON(response.Body, d.opts.MaxResponseBytes, &native)
 	var cause error
 	if native.Error.Code != "" || native.Error.Message != "" {
-		cause = fmt.Errorf("Graph %s: %s", native.Error.Code, native.Error.Message)
+		cause = native.Error
 	}
 	return errors.Join(statusError(response.StatusCode), cause, decodeErr), d.closeBody(response.Body)
 }

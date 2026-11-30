@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	core "github.com/nostalume/mountweave"
@@ -143,27 +142,15 @@ func (d *Driver) resolve(ctx context.Context, a core.NativeAddress) (item, error
 	if err := core.ValidatePath(a.Value()); err != nil {
 		return item{}, err
 	}
-	current := item{ID: identity{OpenID: d.root}, meta: core.Metadata{Kind: core.Directory}}
-	if a.Value() == "/" {
-		return current, nil
-	}
-	for _, name := range strings.Split(a.Value()[1:], "/") {
-		if current.meta.Kind != core.Directory {
+	return childscan.Resolve(ctx, a.Value(), item{ID: identity{OpenID: d.root}, meta: core.Metadata{Kind: core.Directory}}, func(ctx context.Context, parent item, name string) (item, error) {
+		if parent.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		children := iterator{driver: d, parent: current.ID.OpenID}
-		f, found, err := childscan.Unique(ctx, name, func(ctx context.Context) ([]item, error) {
+		children := iterator{driver: d, parent: parent.ID.OpenID}
+		return childscan.Find(ctx, name, func(ctx context.Context) ([]item, error) {
 			return children.next(ctx, core.DefaultPage)
 		}, func(f item) (string, string) { return f.ID.OpenID, f.Name })
-		if err != nil {
-			return item{}, err
-		}
-		if !found {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = f
-	}
-	return current, nil
+	})
 }
 
 func (d *Driver) Stat(ctx context.Context, a core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {

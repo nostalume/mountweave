@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -15,17 +14,18 @@ import (
 )
 
 type item struct {
-	meta      core.Metadata
-	ID        nativeID `json:"fid"`
-	Parent    nativeID `json:"pid"`
-	Name      string   `json:"fn"`
-	Category  string   `json:"fc"`
-	Pick      string   `json:"pc"`
-	Size      *int64   `json:"fs"`
-	Encrypted *int     `json:"isp"`
-	State     string   `json:"aid"`
-	Uploaded  string   `json:"fta"`
-	Modified  *int64   `json:"upt"`
+	meta          core.Metadata
+	websiteOffset int64
+	ID            nativeID `json:"fid"`
+	Parent        nativeID `json:"pid"`
+	Name          string   `json:"fn"`
+	Category      string   `json:"fc"`
+	Pick          string   `json:"pc"`
+	Size          *int64   `json:"fs"`
+	Encrypted     *int     `json:"isp"`
+	State         string   `json:"aid"`
+	Uploaded      string   `json:"fta"`
+	Modified      *int64   `json:"upt"`
 }
 
 func (f *item) prepare() error {
@@ -99,17 +99,25 @@ type page struct {
 }
 
 func (d *Driver) readPage(ctx context.Context, parent string, offset int64, n int) (page, error) {
+	if d.website != nil {
+		return d.website.readPage(ctx, parent, offset, min(n, 1150))
+	}
 	var p page
 	q := url.Values{"cid": {parent}, "offset": {strconv.FormatInt(offset, 10)}, "limit": {strconv.Itoa(min(n, 1150))}, "cur": {"1"}, "show_dir": {"1"}, "o": {"file_name"}, "asc": {"1"}, "custom_order": {"1"}}
 	if err := d.call(ctx, "GET", "/open/ufile/files", q, nil, &p); err != nil {
 		return p, err
 	}
+	return preparePage(p, parent, offset)
+}
+
+func preparePage(p page, parent string, offset int64) (page, error) {
 	if string(p.ID) != parent || p.Data == nil || p.Count == nil || p.Offset == nil || p.Limit == nil || *p.Offset != offset || *p.Limit < 1 || *p.Limit > 1150 || *p.Count < offset || int64(len(p.Data)) > *p.Limit || int64(len(p.Data)) > *p.Count-offset {
 		return p, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid native directory page"))
 	}
 	if p.State != "" && p.State != "1" {
 		return p, core.Fail(core.UpstreamAccessDenied, errors.New("directory is not active"))
 	}
+	p.readable = p.readable || parent == "0" || len(p.Data) != 0
 	for _, a := range p.Path {
 		if a.Encrypted != nil && *a.Encrypted != 0 {
 			return p, core.Fail(core.UnsupportedOperation, errors.New("encrypted directory contents are not available"))
@@ -117,9 +125,6 @@ func (d *Driver) readPage(ctx context.Context, parent string, offset int64, n in
 		if string(a.ID) == parent && a.Encrypted != nil {
 			p.readable = true
 		}
-	}
-	if parent == "0" || len(p.Data) != 0 {
-		p.readable = true
 	}
 	if len(p.Data) == 0 && offset < *p.Count {
 		return p, core.Fail(core.InvalidUpstreamResponse, errors.New("native page cannot advance"))
@@ -136,19 +141,15 @@ func (d *Driver) readPage(ctx context.Context, parent string, offset int64, n in
 	return p, nil
 }
 func (d *Driver) resolve(ctx context.Context, p string) (item, error) {
-	current := d.root
-	if p == "/" {
-		return current, nil
-	}
-	for _, name := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+	return childscan.Resolve(ctx, p, d.root, func(ctx context.Context, parent item, name string) (item, error) {
 		remaining := d.resolvePages
-		if current.Encrypted != nil && *current.Encrypted != 0 {
+		if parent.Encrypted != nil && *parent.Encrypted != 0 {
 			return item{}, core.Fail(core.UnsupportedOperation, errors.New("encrypted directory contents are not available"))
 		}
-		if current.Category != "0" {
+		if parent.Category != "0" {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		parent := string(current.ID)
+		parentID := string(parent.ID)
 		offset := int64(0)
 		next := func(call context.Context) ([]item, error) {
 			if d.resolvePages > 0 {
@@ -157,11 +158,11 @@ func (d *Driver) resolve(ctx context.Context, p string) (item, error) {
 				}
 				remaining--
 			}
-			page, err := d.readPage(call, parent, offset, 1150)
+			page, err := d.readPage(call, parentID, offset, 1150)
 			if err != nil {
 				return nil, err
 			}
-			if len(page.Data) == 0 && !page.readable && (current.Encrypted == nil || *current.Encrypted != 0) {
+			if len(page.Data) == 0 && !page.readable && (parent.Encrypted == nil || *parent.Encrypted != 0) {
 				return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("empty directory omitted encryption state"))
 			}
 			offset += int64(len(page.Data))
@@ -170,16 +171,8 @@ func (d *Driver) resolve(ctx context.Context, p string) (item, error) {
 			}
 			return page.Data, nil
 		}
-		found, exists, err := childscan.Unique(ctx, name, next, func(f item) (string, string) { return string(f.ID), f.Name })
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = found
-	}
-	return current, nil
+		return childscan.Find(ctx, name, next, func(f item) (string, string) { return string(f.ID), f.Name })
+	})
 }
 func (d *Driver) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterator, error) {
 	if q.Delimiter() != "" || q.StartAfter() != "" {
@@ -203,22 +196,23 @@ func (d *Driver) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterat
 }
 
 type iterator struct {
-	d            *Driver
-	parent       string
-	readable     bool
-	offset       int64
-	life         context.Context
-	cancel       context.CancelFunc
-	mu           sync.Mutex
-	done, closed bool
-	failed       error
+	d                *Driver
+	parent           string
+	readable, trash  bool
+	previousTrashIDs map[string]struct{}
+	offset           int64
+	life             context.Context
+	cancel           context.CancelFunc
+	mu               sync.Mutex
+	done, closed     bool
+	failed           error
 }
 
 func (i *iterator) Close() error {
 	i.cancel()
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.closed = true
+	i.closed, i.previousTrashIDs = true, nil
 	return nil
 }
 func (i *iterator) Next(ctx context.Context, n int) (items []core.Metadata, err error) {
@@ -248,6 +242,9 @@ func (i *iterator) Next(ctx context.Context, n int) (items []core.Metadata, err 
 			i.failed = err
 		}
 	}()
+	if i.trash {
+		return i.nextTrash(call, n)
+	}
 	page, err := i.d.readPage(call, i.parent, i.offset, n)
 	if err != nil {
 		return nil, err
@@ -259,9 +256,14 @@ func (i *iterator) Next(ctx context.Context, n int) (items []core.Metadata, err 
 	for _, f := range page.Data {
 		items = append(items, f.meta)
 	}
-	i.offset += int64(len(page.Data))
-	i.done = i.offset == *page.Count
+	return i.advance(items, *page.Count)
+}
+
+func (i *iterator) advance(items []core.Metadata, total int64) ([]core.Metadata, error) {
+	i.offset += int64(len(items))
+	i.done = i.offset == total
 	if i.done {
+		i.previousTrashIDs = nil
 		return items, io.EOF
 	}
 	return items, nil

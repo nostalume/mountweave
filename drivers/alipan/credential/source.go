@@ -31,9 +31,10 @@ type Record struct {
 	Pending bool
 }
 
-// Save succeeds only after a complete, durable replacement. The host owns
-// encoding, exclusive writer admission, and storage; loads must not fall back
-// from an incomplete or pending record to an older confirmed credential.
+// Save succeeds only after a complete, durable replacement. The writer saves
+// a known rotation even during shutdown. The host owns encoding, exclusive
+// writer admission, and storage; loads must not fall back from an incomplete
+// or pending record to an older confirmed credential.
 type Save func(context.Context, Record) error
 
 // Source owns one refresh writer. Cancellation of a waiter does not cancel a
@@ -141,7 +142,7 @@ func (s *Source) startLocked(saveOnly bool) {
 			s.token = token
 			s.dirty = true
 			s.mu.Unlock()
-			if saveErr := s.save(s.life, Record{Token: token}); saveErr != nil {
+			if saveErr := s.save(context.WithoutCancel(s.life), Record{Token: token}); saveErr != nil {
 				err = errors.Join(err, ErrPersistence, saveErr)
 			} else {
 				s.mu.Lock()

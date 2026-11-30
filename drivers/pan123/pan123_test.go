@@ -23,6 +23,208 @@ type wire func(*http.Request) (*http.Response, error)
 
 func (f wire) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+type websiteFixture struct {
+	account, grantID, target string
+	size                     int64
+}
+
+func (s *websiteFixture) List(_ context.Context, parent, cursor string) (WebsitePage, error) {
+	page := WebsitePage{Account: s.account}
+	switch {
+	case parent == "0" && cursor == "":
+		page.Items = []WebsiteItem{{ID: "1", ParentID: "0", Name: "archive", Directory: true}}
+	case parent == "1" && cursor == "":
+		page.Items = []WebsiteItem{{ID: "2", ParentID: "1", Name: "sub", Directory: true}}
+		page.Next = "second"
+	case parent == "1" && cursor == "second":
+		page.Items = []WebsiteItem{{ID: "9007199254740993", ParentID: "1", Name: "original", Size: s.size}}
+	default:
+		return WebsitePage{}, errors.New("unexpected website page")
+	}
+	return page, nil
+}
+
+func (s *websiteFixture) Download(_ context.Context, parent string, file WebsiteFile) (WebsiteGrant, error) {
+	if parent != "1" || file != (WebsiteFile{Account: s.account, ID: "9007199254740993", Name: "original", Size: s.size}) {
+		return WebsiteGrant{}, errors.New("website download lost the selected file")
+	}
+	return WebsiteGrant{Account: s.account, FileID: s.grantID, URL: s.target}, nil
+}
+
+func TestWebsiteMountBindsAccountDirectoryAndBody(t *testing.T) {
+	s, _, c, _, opts := setup(t)
+	ctx := context.Background()
+	site := &websiteFixture{account: "40", grantID: "9007199254740993", target: s.content + "/blob", size: 6}
+	released := 0
+	o := WebsiteOptions{Session: site, Account: site.account, RootPath: "/archive", RootID: "1", ContentClient: opts.ContentClient,
+		Release: func() error { released++; return nil }}
+	d, err := OpenWebsite(ctx, o)
+	if err != nil || d.RootID() != "1" {
+		t.Fatal(d, err)
+	}
+	if _, err := c.Install("/site", d); err != nil {
+		_ = d.Close()
+		t.Fatal(err)
+	}
+	file := core.Path("/site/original")
+	opened, err := c.Open(ctx, "u", file, core.OpenOptions{Range: &core.Range{Start: 1, End: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(opened.Body)
+	err = errors.Join(err, opened.Body.Close())
+	if err != nil || string(data) != "b" || opened.Range == nil || *opened.Range != (core.ContentRange{Start: 1, End: 1, Total: 6}) {
+		t.Fatal(opened.Range, string(data), err)
+	}
+
+	site.grantID = "2"
+	_, err = c.Open(ctx, "u", file, core.OpenOptions{})
+	if core.CodeOf(err) != core.InvalidUpstreamResponse || s.bodyCalls.Load() != 1 {
+		t.Fatal("mismatched grant reached the body endpoint", err)
+	}
+	site.account = "41"
+	_, err = c.Open(ctx, "u", file, core.OpenOptions{})
+	if !errors.Is(err, ErrWebsiteBindingMismatch) || s.bodyCalls.Load() != 1 {
+		t.Fatal("changed account reached the body endpoint", err)
+	}
+	if got, err := OpenWebsite(ctx, o); got != nil || !errors.Is(err, ErrWebsiteBindingMismatch) || released != 0 {
+		t.Fatal("unsuccessful reopen acquired session ownership", err, released)
+	}
+	site.account, site.grantID, site.size = "40", "9007199254740993", 7
+	if _, err = c.Open(ctx, "u", file, core.OpenOptions{}); core.CodeOf(err) != core.InvalidUpstreamResponse {
+		t.Fatal("body length disagreed with selected file", err)
+	}
+	if err := c.Close(ctx); err != nil || released != 1 {
+		t.Fatal("Core retirement did not release the website session once", err, released)
+	}
+	releaseErr := errors.New("temporary website release failure")
+	o.Release = func() error {
+		released++
+		if released == 2 {
+			return releaseErr
+		}
+		return nil
+	}
+	owned, err := OpenWebsite(ctx, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owned.Close(); !errors.Is(err, releaseErr) {
+		t.Fatal("failed website release was lost", err)
+	}
+	if err := errors.Join(owned.Close(), owned.Close()); err != nil || released != 3 {
+		t.Fatal("website release did not stop retrying after success", err, released)
+	}
+}
+
+type websiteMutationFixture struct {
+	*websiteFixture
+	calls int
+	moved bool
+}
+
+func (s *websiteMutationFixture) List(ctx context.Context, parent, cursor string) (WebsitePage, error) {
+	if parent == "2" && cursor == "" && s.moved {
+		return WebsitePage{Account: s.account, Items: []WebsiteItem{
+			{ID: "3", ParentID: parent, Name: "original", Size: 8},
+			{ID: "9007199254740993", ParentID: parent, Name: "original (1)", Size: 6},
+		}}, nil
+	}
+	return s.websiteFixture.List(ctx, parent, cursor)
+}
+
+func (s *websiteMutationFixture) Move(_ context.Context, parent string, file WebsiteFile, directory string) (string, core.Change, error) {
+	if err := s.checkMutation(parent, file); err != nil || directory != "2" {
+		return "", core.Change{Effect: core.Unchanged}, core.Fail(core.InvalidRequest, err)
+	}
+	s.moved = true
+	return "original (1)", core.Change{Effect: core.Applied, Before: core.TargetMissing}, nil
+}
+
+func (s *websiteMutationFixture) Rename(_ context.Context, parent string, file WebsiteFile, name string) (core.Change, error) {
+	if err := s.checkMutation(parent, file); err != nil {
+		return core.Change{Effect: core.Unchanged}, err
+	}
+	switch name {
+	case "renamed":
+		return core.Change{Effect: core.Applied}, nil
+	case "occupied":
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.AlreadyExists, nil)
+	default:
+		return core.Change{}, core.Fail(core.UpstreamTimeout, nil)
+	}
+}
+
+func (s *websiteMutationFixture) Recycle(_ context.Context, parent string, file WebsiteFile) (core.Change, error) {
+	if err := s.checkMutation(parent, file); err != nil {
+		return core.Change{Effect: core.Unchanged}, err
+	}
+	return core.Change{Effect: core.Applied}, nil
+}
+
+func (s *websiteMutationFixture) checkMutation(parent string, file WebsiteFile) error {
+	s.calls++
+	if parent != "1" || file != (WebsiteFile{Account: "40", ID: "9007199254740993", Name: "original", Size: 6}) {
+		return errors.New("unexpected website mutation identity")
+	}
+	return nil
+}
+
+func TestWebsiteMutations(t *testing.T) {
+	_, _, c, _, _ := setup(t)
+	ctx := t.Context()
+	site := &websiteMutationFixture{websiteFixture: &websiteFixture{account: "40", size: 6}}
+	d, err := OpenWebsite(ctx, WebsiteOptions{Session: site, Account: "40", RootPath: "/archive", Release: func() error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Install("/site", d); err != nil {
+		t.Fatal(err)
+	}
+	file, dir := core.Path("/site/original"), core.Path("/site/sub")
+	for _, target := range []core.Address{core.Path("/site/sub/original"), core.Path("/site/sub/renamed")} {
+		result, err := c.Move(ctx, "u", file, target)
+		if result.Source.Effect != core.Unchanged || result.Target.Effect != core.Unchanged ||
+			core.CodeOf(err) != core.UnsupportedOperation || site.calls != 0 {
+			t.Fatal("cross-directory move reached dispatch", result, err, site.calls)
+		}
+	}
+	if result, err := c.Move(ctx, "u", dir, core.Path("/site/sub-renamed")); result.Target.Effect != core.Unchanged ||
+		core.CodeOf(err) != core.UnsupportedOperation || site.calls != 0 {
+		t.Fatal("directory rename reached dispatch", result, err, site.calls)
+	}
+	if result, err := c.Remove(ctx, "u", file, core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemovePermanent}); result.Effect != core.Unchanged ||
+		core.CodeOf(err) != core.UnsupportedOperation || site.calls != 0 {
+		t.Fatal("permanent deletion reached recycling", result, err, site.calls)
+	}
+	trash := core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemoveTrash}
+	if result, err := c.Remove(ctx, "u", dir, trash); result.Effect != core.Unchanged ||
+		core.CodeOf(err) != core.UnsupportedOperation || site.calls != 0 {
+		t.Fatal("directory recycle reached dispatch", result, err, site.calls)
+	}
+	if result, err := c.Move(ctx, "u", file, core.Path("/site/occupied")); result.Source.Effect != core.Unchanged ||
+		result.Target.Effect != core.Unchanged || core.CodeOf(err) != core.AlreadyExists {
+		t.Fatal("native name conflict was lost", result, err)
+	}
+	if result, err := c.Move(ctx, "u", file, core.Path("/site/no-reply")); result.Source.Effect != core.Unknown ||
+		result.Target.Effect != core.Unknown || core.CodeOf(err) != core.UpstreamTimeout {
+		t.Fatal("missing native reply changed the effect", result, err)
+	}
+	if result, err := c.Move(ctx, "u", file, core.Path("/site/renamed")); result.Source.Effect != core.Applied ||
+		result.Target.Effect != core.Applied || result.Target.Before != core.TargetMissing || err != nil {
+		t.Fatal("rename did not preserve the native effect", result, err)
+	}
+	if result, err := c.Remove(ctx, "u", file, trash); result.Effect != core.Applied ||
+		err != nil || site.calls != 4 {
+		t.Fatal("file recycle did not preserve the native effect", result, err, site.calls)
+	}
+	result, err := c.MoveInto(ctx, "u", file, dir)
+	if result.Source.Effect != core.Applied || result.Target.Effect != core.Applied ||
+		result.Destination != core.Path("/site/sub/original (1)") || err != nil || site.calls != 5 {
+		t.Fatal("directory move did not return the confirmed allocated name", result, err, site.calls)
+	}
+}
+
 type fixture struct {
 	mu                sync.Mutex
 	mode              string
@@ -501,7 +703,7 @@ func TestRootsPagesAndAuthorizedBody(t *testing.T) {
 	if change, err := c.Mkdir(ctx, "u", core.Path("/remote/folder%中")); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/mkdir") != 0 {
 		t.Fatal("default directory creation was not disabled", change, err)
 	}
-	if change, err := c.Remove(ctx, "u", core.Path("/remote/p%+中")); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/trash") != 0 || s.count("/list") != calls {
+	if change, err := c.Remove(ctx, "u", core.Path("/remote/p%+中"), core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemoveTrash}); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/trash") != 0 || s.count("/list") != calls {
 		t.Fatal("default file removal was not disabled", change, err)
 	}
 }
@@ -529,12 +731,19 @@ func TestNativeDifferencesAndFailureBoundaries(t *testing.T) {
 	if change, err := c.Remove(ctx, "u", core.Path("/remote/denied")); change.Effect != core.Unchanged || core.CodeOf(err) != core.PermissionDenied || s.count("/list") != lists {
 		t.Fatal("unauthorized trash request", change, err)
 	}
-	for _, policy := range []core.RemoveOptions{{When: core.IfPresent()}, {Target: core.RemoveNonDirectory}} {
+	trash := core.RemoveOptions{Target: core.RemoveNonDirectory, Disposition: core.RemoveTrash}
+	for _, policy := range []core.RemoveOptions{
+		{When: core.IfPresent()},
+		{Target: core.RemoveNonDirectory},
+		{Disposition: core.RemoveTrash, When: core.IfPresent()},
+		{Disposition: core.RemoveTrash, Target: core.RemoveEmptyDirectory},
+		{Disposition: core.RemovePermanent, Target: core.RemoveNonDirectory},
+	} {
 		if change, err := c.Remove(ctx, "u", file, policy); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/list") != lists {
 			t.Fatal(policy, change, err)
 		}
 	}
-	if change, err := c.Remove(ctx, "u", core.Path("/remote/sub")); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/trash") != 0 {
+	if change, err := c.Remove(ctx, "u", core.Path("/remote/sub"), trash); change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || s.count("/trash") != 0 {
 		t.Fatal("directory was not refused", change, err)
 	}
 	for index, tc := range []struct {
@@ -543,7 +752,7 @@ func TestNativeDifferencesAndFailureBoundaries(t *testing.T) {
 		code   core.Code
 	}{{"", core.Applied, ""}, {"trash-refused", core.Unknown, core.UpstreamFailure}, {"trash-truncated", core.Unknown, core.InvalidUpstreamResponse}} {
 		s.set(tc.mode)
-		change, err := c.Remove(ctx, "u", file)
+		change, err := c.Remove(ctx, "u", file, trash)
 		if change.Effect != tc.effect || change.Before != core.TargetUnknown || (tc.code == "") != (err == nil) ||
 			err != nil && core.CodeOf(err) != tc.code || s.count("/trash") != index+1 {
 			t.Fatal(tc.mode, change, err)
@@ -554,7 +763,7 @@ func TestNativeDifferencesAndFailureBoundaries(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		change, err := c.Remove(call, "u", file)
+		change, err := c.Remove(call, "u", file, trash)
 		if change.Effect != core.Unknown {
 			t.Errorf("canceled removal effect: %v", change)
 		}

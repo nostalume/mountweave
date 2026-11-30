@@ -19,10 +19,7 @@ import (
 func TestTreeRootsReplacementAndMovePhases(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	d, err := local.New(root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 1024})
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 1024})
 	c := newCore(t, core.Options{Authorize: func(_ context.Context, p core.Principal, a core.Action, _ core.Address) error {
 		if p == "create-only" && (a == core.RemoveAction || a == core.RemoveTreeAction) {
 			return errors.New("deletion not granted")
@@ -106,10 +103,7 @@ func TestTreeRootsReplacementAndMovePhases(t *testing.T) {
 	raceRoot := t.TempDir()
 	write(t, raceRoot, "from", []byte("source"))
 	write(t, raceRoot, "to", []byte("old"))
-	native, err := local.New(raceRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
+	native := newLocal(t, raceRoot)
 	calls := 0
 	mover := &relocatingDriver{Driver: native, move: func(ctx context.Context, from, to string) (core.Change, error) {
 		calls++
@@ -169,16 +163,13 @@ func TestAliasesAndTreeCopy(t *testing.T) {
 		return allow(ctx, p, a, core.Path(target))
 	}})
 	defer closeCore(t, c)
-	storage, err := local.New(root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 64, MaxConcurrentCommits: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	storage := newLocal(t, root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 64, MaxConcurrentCommits: 1})
 	m := installCopyMount(t, c, "/files", storage)
 	if err := c.BindAlias(ctx, "/view", m, "/source"); err != nil {
 		t.Fatal(err)
 	}
 	deny = true
-	_, err = c.Open(ctx, "alice", core.Path("/view/a"), core.OpenOptions{})
+	_, err := c.Open(ctx, "alice", core.Path("/view/a"), core.OpenOptions{})
 	code(t, err, core.PermissionDenied)
 	deny = false
 	change, err := c.Remove(ctx, "alice", core.Path("/view"))
@@ -407,15 +398,9 @@ func TestTreeCopyRefusalAndPartialEffects(t *testing.T) {
 	write(t, from, "b", []byte("b"))
 	c := newCore(t, core.Options{})
 	defer closeCore(t, c)
-	source, err := local.New(from)
-	if err != nil {
-		t.Fatal(err)
-	}
+	source := newLocal(t, from)
 	installCopyMount(t, c, "/from", source)
-	target, err := local.New(to)
-	if err != nil {
-		t.Fatal(err)
-	}
+	target := newLocal(t, to)
 	fault := errors.New("target acknowledged with a completion fault")
 	calls := 0
 	writer := &treeWriter{DirectoryMaker: target, copyWriter: &copyWriter{Driver: target, create: func(ctx context.Context, name string, input io.Reader, length *int64) (core.Change, error) {
@@ -551,10 +536,7 @@ func TestTreeRemovalBoundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			storage, err := local.New(root)
-			if err != nil {
-				t.Fatal(err)
-			}
+			storage := newLocal(t, root)
 			c := newCore(t, core.Options{})
 			defer closeCore(t, c)
 			opens := 0
@@ -613,10 +595,7 @@ func TestTreeRemovalBoundaries(t *testing.T) {
 		if err := os.Symlink("../other", filepath.Join(root, "tree", "link")); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}
-		storage, err := local.New(root)
-		if err != nil {
-			t.Fatal(err)
-		}
+		storage := newLocal(t, root)
 		c := newCore(t, core.Options{})
 		defer closeCore(t, c)
 		armed, opens := false, 0
@@ -673,10 +652,7 @@ func TestSubtreeRemovalAuthorityAndFallback(t *testing.T) {
 		return errors.New("no child/list grant")
 	}})
 	defer closeCore(t, c)
-	d, err := local.New(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root)
 	m := installCopyMount(t, c, "/files", d)
 	if err := c.BindAlias(ctx, "/view", m, "/"); err != nil {
 		t.Fatal(err)
@@ -712,6 +688,55 @@ func TestSubtreeRemovalAuthorityAndFallback(t *testing.T) {
 	}
 }
 
+func TestStrictTreeRemoval(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "tree"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "tree/a", []byte("a"))
+	write(t, dir, "tree/b", []byte("b"))
+	blockChild := true
+	c := newCore(t, core.Options{Authorize: func(_ context.Context, _ core.Principal, action core.Action, addr core.Address) error {
+		if blockChild && action == core.PurgeAction && addr == core.Path("/files/tree/b") {
+			return errors.New("cannot permanently remove b")
+		}
+		return nil
+	}})
+	defer closeCore(t, c)
+	d := newLocal(t, dir)
+	installCopyMount(t, c, "/files", d)
+	target := core.Path("/files/tree")
+	limits := core.TreeOptions{MaxEntries: 10, MaxPlanBytes: 128}
+	purge := core.DirectoryRemoveOptions{Disposition: core.RemovePermanent}
+	trash := core.DirectoryRemoveOptions{Scope: core.Subtree, Disposition: core.RemoveTrash}
+	for _, test := range []struct {
+		options core.DirectoryRemoveOptions
+		code    core.Code
+	}{
+		{purge, core.PermissionDenied},
+		{trash, core.UnsupportedOperation},
+	} {
+		got, err := c.RemoveTree(ctx, "alice", target, limits, test.options)
+		if got.Change.Effect != core.Unchanged || core.CodeOf(err) != test.code {
+			t.Fatal(got, err)
+		}
+		for _, name := range []string{"a", "b"} {
+			if _, err := os.Stat(filepath.Join(dir, "tree", name)); err != nil {
+				t.Fatal(name, err)
+			}
+		}
+	}
+	blockChild = false
+	got, err := c.RemoveTree(ctx, "alice", target, limits, purge)
+	if got.Change.Effect != core.Applied || len(got.Items) != 3 || got.Items[2].RelativePath != "/" || err != nil {
+		t.Fatal(got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "tree")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
 func TestTreeRemovalEffectsAndCleanup(t *testing.T) {
 	for _, mode := range []string{"cancel", "retire", "close-fault", "prepare", "read-only", "permission", "rebind"} {
 		t.Run(mode, func(t *testing.T) {
@@ -732,10 +757,7 @@ func TestTreeRemovalEffectsAndCleanup(t *testing.T) {
 			for _, name := range names {
 				write(t, root, "tree/"+name, []byte(name))
 			}
-			storage, err := local.New(root)
-			if err != nil {
-				t.Fatal(err)
-			}
+			storage := newLocal(t, root)
 			fault := errors.New("directory preparation or close not acknowledged")
 			var c *core.Core
 			var m *core.Mount
@@ -968,15 +990,9 @@ func TestTreeMergeBoundaries(t *testing.T) {
 					closeCore(t, c)
 				}
 			}()
-			source, err := local.New(from)
-			if err != nil {
-				t.Fatal(err)
-			}
+			source := newLocal(t, from)
 			installCopyMount(t, c, "/from", source)
-			target, err := local.New(to)
-			if err != nil {
-				t.Fatal(err)
-			}
+			target := newLocal(t, to)
 			defer func() {
 				if retained {
 					_ = target.Close() // The injected failure retains its Core use.
@@ -1115,19 +1131,13 @@ func TestTreePublicationEffects(t *testing.T) {
 				return allow(ctx, p, action, core.Path(name))
 			}})
 			defer closeCore(t, c)
-			source, err := local.New(from)
-			if err != nil {
-				t.Fatal(err)
-			}
+			source := newLocal(t, from)
 			installCopyMount(t, c, "/from", source)
 			budget := int64(6)
 			if mode == "quota" {
 				budget = 1
 			}
-			target, err := local.New(to, local.Options{StagingDirectory: staging, MaxStagingBytes: budget, MaxConcurrentCommits: 1})
-			if err != nil {
-				t.Fatal(err)
-			}
+			target := newLocal(t, to, local.Options{StagingDirectory: staging, MaxStagingBytes: budget, MaxConcurrentCommits: 1})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			fault := errors.New("input or confirmed-publication failure")

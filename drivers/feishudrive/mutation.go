@@ -10,13 +10,23 @@ import (
 	core "github.com/nostalume/mountweave"
 )
 
+// RemoveWithDisposition supports recycling a single uploaded file.
+func (d *Driver) RemoveWithDisposition(ctx context.Context, address core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
+	if options.Disposition != core.RemoveTrash || options.Target != "" && options.Target != core.RemoveNonDirectory {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
+	options.Disposition = ""
+	options.Target = ""
+	return d.Remove(ctx, address, options)
+}
+
 // Remove moves one selected uploaded file to the native recycle bin.
 func (d *Driver) Remove(ctx context.Context, address core.NativeAddress, options ...core.RemoveOptions) (core.Change, error) {
 	result := core.Change{Effect: core.Unchanged}
 	if len(options) > 1 {
 		return result, core.Fail(core.InvalidRequest, nil)
 	}
-	if !d.allowRemove || len(options) == 1 && (options[0].Target != "" || !options[0].When.Empty()) {
+	if !d.allowRemove || len(options) == 1 && (options[0].Disposition != "" || options[0].Target != "" || !options[0].When.Empty()) {
 		return result, core.Fail(core.UnsupportedOperation, nil)
 	}
 	if err := d.check(ctx, address); err != nil {
@@ -62,3 +72,4 @@ func (d *Driver) Remove(ctx context.Context, address core.NativeAddress, options
 }
 
 var _ core.Remover = (*Driver)(nil)
+var _ core.DispositionRemover = (*Driver)(nil)

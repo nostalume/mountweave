@@ -60,15 +60,9 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	if o.MaxResponseBytes == 0 {
 		o.MaxResponseBytes = 4 << 20
 	}
-	d := &Driver{root: item{meta: core.Metadata{Kind: core.Directory}}, api: *o.Client,
+	d := &Driver{root: item{meta: core.Metadata{Kind: core.Directory}},
+		api: httpcontent.IsolatedClient(o.Client), content: httpcontent.IsolatedClient(o.ContentClient),
 		limit: o.MaxResponseBytes, resolvePages: o.MaxResolvePages}
-	if o.ContentClient != nil {
-		d.content = *o.ContentClient
-	}
-	for _, client := range []*http.Client{&d.api, &d.content} {
-		client.Jar = nil
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
 	var err error
 	if o.RootID != 0 {
 		d.root, err = d.folder(ctx, o.RootID)

@@ -13,11 +13,11 @@ your application needs.
 From your application's module, install Core with Go 1.24 or newer.
 
 ```sh
-go get github.com/nostalume/mountweave@v0.2.0
+go get github.com/nostalume/mountweave@v0.5.0
 ```
 
 Optional modules have independent versions and Go requirements.
-[Module tags](https://github.com/nostalume/mountweave/tags) · [Core API](https://pkg.go.dev/github.com/nostalume/mountweave@v0.2.0)
+[Module tags](https://github.com/nostalume/mountweave/tags) · [Core API](https://pkg.go.dev/github.com/nostalume/mountweave@v0.5.0)
 
 ## Mount a local directory
 
@@ -53,10 +53,12 @@ the application shuts down.
 
 ## Documentation
 
-- Find a storage service for your workload. [Driver recommendations](docs/driver-recommendations.md)
-- Check which operations and guarantees a Driver supports. [Driver capabilities](docs/drivers.md)
-- Understand the file model, mount ownership and optional components. [Architecture](docs/architecture.md)
-- Integrate with the JSON HTTP endpoint. [OpenAPI](api/openapi.json)
+- [Architecture](docs/architecture.md): where responsibilities live and where to make changes.
+- [File service specification](docs/specification.md): addressing, permissions, effects and resource lifetimes.
+- [Driver capabilities](docs/drivers.md): supported operations and links to native configuration.
+- [Driver development](docs/driver-development.md): add or improve a source and verify its guarantees.
+- [Driver recommendations](docs/driver-recommendations.md): compare access requirements, capacity and transfer limits.
+- [OpenAPI](api/openapi.json): JSON HTTP requests and responses.
 
 ## Contributing
 

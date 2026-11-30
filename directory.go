@@ -34,12 +34,28 @@ type ChildRemover interface {
 	RemoveChild(context.Context, string, RemoveOptions) (Change, error)
 }
 
+// ChildDispositionRemover opts a bound scope into explicit permanent removal.
+// It obeys the ChildRemover contract. A retained subtree cannot be represented
+// as individually trashed entries.
+type ChildDispositionRemover interface {
+	RemoveChildWithDisposition(context.Context, string, RemoveOptions) (Change, error)
+}
+
 // directory owns its native scope and the exact captured parent address. The
 // owner use may authorize that directory or a child mutation opening its parent.
 type directory struct {
 	owner  *use
 	at     *location
 	native DirectoryScope
+}
+
+func (d *directory) supportsChildRemoval(disposition RemoveDisposition) bool {
+	if disposition != "" {
+		_, ok := d.native.(ChildDispositionRemover)
+		return ok
+	}
+	_, ok := d.native.(ChildRemover)
+	return ok
 }
 
 func (d *directory) close() error {
@@ -102,14 +118,25 @@ func (d *directory) removeChild(u *use, options RemoveOptions) (Change, error) {
 	if u.binding != d.at.binding || path.Dir(u.path) != d.at.path {
 		return Change{Effect: Unchanged}, Fail(InvalidRequest, nil)
 	}
-	remover, ok := d.native.(ChildRemover)
-	if !ok {
-		return Change{Effect: Unchanged}, Fail(UnsupportedOperation, nil)
-	}
 	if err := u.ctx.Err(); err != nil {
 		return Change{Effect: Unchanged}, err
 	}
-	result, err := remover.RemoveChild(u.ctx, path.Base(u.path), options)
+	var result Change
+	var err error
+	name := path.Base(u.path)
+	if options.Disposition != "" {
+		remover, ok := d.native.(ChildDispositionRemover)
+		if !ok {
+			return Change{Effect: Unchanged}, Fail(UnsupportedOperation, nil)
+		}
+		result, err = remover.RemoveChildWithDisposition(u.ctx, name, options)
+	} else {
+		remover, ok := d.native.(ChildRemover)
+		if !ok {
+			return Change{Effect: Unchanged}, Fail(UnsupportedOperation, nil)
+		}
+		result, err = remover.RemoveChild(u.ctx, name, options)
+	}
 	return u.mount.core.finishChange(u, result, err)
 }
 

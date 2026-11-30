@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 
 	core "github.com/nostalume/mountweave"
@@ -87,25 +85,13 @@ func (d *Driver) lookup(ctx context.Context, a core.NativeAddress) (item, error)
 	if err := core.ValidatePath(a.Value()); err != nil {
 		return item{}, err
 	}
-	current := item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}
-	if a.Value() == "/" {
-		return current, nil
-	}
-	for _, name := range strings.Split(a.Value()[1:], "/") {
-		if current.meta.Kind != core.Directory {
+	return childscan.Resolve(ctx, a.Value(), item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}, func(ctx context.Context, parent item, name string) (item, error) {
+		if parent.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		scan := listing{d: d, parent: current.ID}
-		found, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) (string, string) { return f.ID, f.Name })
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = found
-	}
-	return current, nil
+		scan := listing{d: d, parent: parent.ID}
+		return childscan.Find(ctx, name, scan.next, func(f item) (string, string) { return f.ID, f.Name })
+	})
 }
 
 func (d *Driver) Stat(ctx context.Context, a core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
@@ -147,23 +133,7 @@ type iterator struct {
 func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.life.Err() != nil {
-		return nil, io.ErrClosedPipe
-	}
-	if n < 1 {
-		return nil, core.Fail(core.InvalidRequest, nil)
-	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(i.life, cancel)
-	defer cancel()
-	defer stop()
-	items, err := i.scan.next(call)
-	if cause := call.Err(); cause != nil {
-		if err == io.EOF {
-			err = nil
-		}
-		return nil, errors.Join(cause, err)
-	}
+	items, err := childscan.ReadPage(ctx, i.life, n, i.scan.next)
 	if err != nil && err != io.EOF {
 		return nil, err
 	}
@@ -202,10 +172,5 @@ func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOpti
 	if err != nil {
 		return core.Opened{}, err
 	}
-	switch resp.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		return d.cleanup.OpenBody(resp, o.Range, f.Name)
-	default:
-		return core.Opened{}, errors.Join(responseError(resp.StatusCode), d.cleanup.CloseBody(resp.Body))
-	}
+	return d.cleanup.OpenDownload(resp, o.Range, f.Name, responseError)
 }

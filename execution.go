@@ -12,19 +12,13 @@ type ExecutionOptions struct {
 }
 
 func concurrency(options []ExecutionOptions) (int, error) {
-	if len(options) > 1 {
+	if len(options) == 0 {
+		return 1, nil
+	}
+	if len(options) > 1 || options[0].Concurrency < 0 {
 		return 0, Fail(InvalidRequest, nil)
 	}
-	n := 1
-	if len(options) == 1 {
-		if options[0].Concurrency < 0 {
-			return 0, Fail(InvalidRequest, nil)
-		}
-		if options[0].Concurrency > 0 {
-			n = options[0].Concurrency
-		}
-	}
-	return n, nil
+	return max(1, options[0].Concurrency), nil
 }
 
 type access struct {
@@ -94,7 +88,7 @@ func execute[T any](ctx context.Context, count, limit int, results []T, prepare 
 			stop = errors.Join(stop, item.err)
 		}
 	}
-	var pending *work[T]
+	var pending work[T]
 	next := 0
 	cancel := ctx.Done()
 	for next < count || len(active) != 0 {
@@ -117,9 +111,8 @@ func execute[T any](ctx context.Context, count, limit int, results []T, prepare 
 			continue
 		}
 		if next < count && len(active) < limit {
-			if pending == nil {
-				item := prepare(next)
-				pending = &item
+			if pending.run == nil {
+				pending = prepare(next)
 			}
 			blocked := false
 			for _, ranges := range active {
@@ -129,12 +122,12 @@ func execute[T any](ctx context.Context, count, limit int, results []T, prepare 
 				}
 			}
 			if !blocked {
-				index, item := base+next, *pending
+				index, item := base+next, pending
 				var zero T
 				results = append(results, zero)
 				active[index] = item.accesses
 				next++
-				pending = nil
+				pending = work[T]{}
 				go func() {
 					value, err := item.run()
 					done <- completed{index: index, value: value, err: err}

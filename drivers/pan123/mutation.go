@@ -34,11 +34,8 @@ func (d *Driver) Mkdir(ctx context.Context, address core.NativeAddress) (core.Ch
 	if err != nil {
 		return result, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := d.active(ctx); err != nil {
 		return result, err
-	}
-	if d.closed.Load() {
-		return result, core.Fail(core.MountUnavailable, nil)
 	}
 	result.Effect = core.Unknown
 	var receipt struct {
@@ -65,13 +62,22 @@ func (d *Driver) directoryID(ctx context.Context, name string) (string, error) {
 	return string(entry.ID), nil
 }
 
+// RemoveWithDisposition recycles a regular file by its native ID.
+func (d *Driver) RemoveWithDisposition(ctx context.Context, address core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
+	if options.Disposition != core.RemoveTrash || !options.When.Empty() ||
+		(options.Target != "" && options.Target != core.RemoveNonDirectory) {
+		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
+	}
+	return d.Remove(ctx, address)
+}
+
 // Remove moves the selected file ID to the native recycle bin.
 func (d *Driver) Remove(ctx context.Context, address core.NativeAddress, policies ...core.RemoveOptions) (core.Change, error) {
 	result := core.Change{Effect: core.Unchanged}
 	if len(policies) > 1 {
 		return result, core.Fail(core.InvalidRequest, nil)
 	}
-	if !d.allowRemove || len(policies) == 1 && (!policies[0].When.Empty() || policies[0].Target != "") {
+	if !d.allowRemove || len(policies) == 1 && (policies[0].Disposition != "" || !policies[0].When.Empty() || policies[0].Target != "") {
 		return result, core.Fail(core.UnsupportedOperation, nil)
 	}
 	if err := d.check(ctx, address); err != nil {
@@ -91,11 +97,8 @@ func (d *Driver) Remove(ctx context.Context, address core.NativeAddress, policie
 	if err != nil {
 		return result, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := d.active(ctx); err != nil {
 		return result, err
-	}
-	if d.closed.Load() {
-		return result, core.Fail(core.MountUnavailable, nil)
 	}
 	result.Effect = core.Unknown
 	decoded, err := d.request(&d.api, req, nil)
@@ -107,3 +110,4 @@ func (d *Driver) Remove(ctx context.Context, address core.NativeAddress, policie
 
 var _ core.DirectoryMaker = (*Driver)(nil)
 var _ core.Remover = (*Driver)(nil)
+var _ core.DispositionRemover = (*Driver)(nil)

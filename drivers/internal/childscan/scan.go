@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 
 	core "github.com/nostalume/mountweave"
@@ -13,8 +14,8 @@ import (
 // Unique retains one candidate until native enumeration proves it unique.
 // Only literal io.EOF confirms a complete scan and may accompany final entries.
 // The caller owns page progress, validation, budgets and response cleanup.
-func Unique[T any](ctx context.Context, name string, next func(context.Context) ([]T, error), identify func(T) (id, name string)) (found T, exists bool, err error) {
-	var foundID string
+func Unique[T any, ID comparable](ctx context.Context, name string, next func(context.Context) ([]T, error), identify func(T) (ID, string)) (found T, exists bool, err error) {
+	var foundID ID
 	for {
 		if err := ctx.Err(); err != nil {
 			return found, exists, err
@@ -40,6 +41,96 @@ func Unique[T any](ctx context.Context, name string, next func(context.Context) 
 			return found, exists, ctx.Err()
 		}
 	}
+}
+
+// Resolve walks a validated tree path using the driver's exact child lookup.
+func Resolve[T any](ctx context.Context, path string, root T, child func(context.Context, T, string) (T, error)) (T, error) {
+	if path == "/" {
+		return root, nil
+	}
+	for name := range strings.SplitSeq(strings.TrimPrefix(path, "/"), "/") {
+		next, err := child(ctx, root, name)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		root = next
+	}
+	return root, nil
+}
+
+// Find returns an exact child only after Unique completes the native listing.
+func Find[T any, ID comparable](ctx context.Context, name string, next func(context.Context) ([]T, error), identify func(T) (ID, string)) (T, error) {
+	child, exists, err := Unique(ctx, name, next, identify)
+	var zero T
+	if err != nil {
+		return zero, err
+	}
+	if !exists {
+		return zero, core.Fail(core.NotFound, nil)
+	}
+	return child, nil
+}
+
+// ReadPage scopes one native page request to the caller and iterator lifetime.
+// The iterator serializes calls and owns its native continuation and cleanup.
+func ReadPage[T any](ctx, life context.Context, n int, next func(context.Context) ([]T, error)) ([]T, error) {
+	if life.Err() != nil {
+		return nil, io.ErrClosedPipe
+	}
+	if n < 1 {
+		return nil, core.Fail(core.InvalidRequest, nil)
+	}
+	call, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(life, cancel)
+	defer cancel()
+	defer stop()
+	items, err := next(call)
+	if cause := call.Err(); cause != nil {
+		if err == io.EOF {
+			err = nil
+		}
+		return nil, errors.Join(cause, err)
+	}
+	return items, err
+}
+
+// PageTokens tracks native progress within one listing. An empty token ends it
+// and releases its history. A repeated token leaves progress unchanged.
+type PageTokens struct {
+	Current string
+	Done    bool
+	seen    map[string]struct{}
+}
+
+func (p *PageTokens) Advance(next string) bool {
+	if next == "" {
+		*p = PageTokens{Done: true}
+		return true
+	}
+	if _, seen := p.seen[next]; seen || next == p.Current {
+		return false
+	}
+	if p.Current != "" {
+		if p.seen == nil {
+			p.seen = make(map[string]struct{})
+		}
+		p.seen[p.Current] = struct{}{}
+	}
+	p.Current, p.Done = next, false
+	return true
+}
+
+// TokenPage publishes a native marker page after checking that it advances.
+// A terminal page keeps its entries and releases the token history.
+func TokenPage[T any](p *PageTokens, next string, items []T, repeated string) ([]T, error) {
+	if !p.Advance(next) {
+		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New(repeated))
+	}
+	if p.Done {
+		return items, io.EOF
+	}
+	return items, nil
 }
 
 // Items transfers an already-read list to an iterator. Next returns slices of

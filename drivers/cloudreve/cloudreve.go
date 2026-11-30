@@ -17,6 +17,7 @@ import (
 	"time"
 
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/drivers/internal/httpcontent"
 	"github.com/nostalume/mountweave/drivers/internal/upload"
 )
 
@@ -103,7 +104,8 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 	if opts.RangeAttempts == 0 {
 		opts.RangeAttempts = 1
 	}
-	d := &Driver{opts: opts, api: isolatedClient(opts.APIClient), content: isolatedClient(opts.ContentClient), pending: make(map[uint64]pendingUpload)}
+	api, content := httpcontent.IsolatedClient(opts.APIClient), httpcontent.IsolatedClient(opts.ContentClient)
+	d := &Driver{opts: opts, api: &api, content: &content, pending: make(map[uint64]pendingUpload)}
 	if opts.MaxBufferedBytes != 0 {
 		d.buffer, _ = upload.New(opts.MaxBufferedBytes, 1)
 	}
@@ -119,13 +121,6 @@ func Open(ctx context.Context, opts Options) (*Driver, error) {
 		return d, err
 	}
 	return d, nil
-}
-
-func isolatedClient(client *http.Client) *http.Client {
-	copy := *client
-	copy.Jar = nil
-	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &copy
 }
 
 // parseURI admits only an ordinary account tree, never a search or share view.

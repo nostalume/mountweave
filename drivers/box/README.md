@@ -19,11 +19,16 @@ seen to reject cycles. Core owns the public cursor. `MaxResponseBytes` limits
 each metadata response and defaults to 4 MiB. A web link is visible without a
 file size and has no readable body.
 
+An account-root mount can list the Box recycle bin using the same marker
+pagination. Entries show the deletion time when Box supplies it. Original
+paths are unknown. Folder mounts continue to expose their selected tree.
+
 Original file bytes stream directly. Actual HTTP body and range results are
 reported, including full-response fallback. A pending download preserves a
 numeric `Retry-After` as an error cause. Writes, version selection, and bound
 file access are outside this module's contract.
 
 [Folder listing](https://developer.box.com/reference/get-folders-id-items) ·
+[Recycle-bin list](https://developer.box.com/reference/get-folders-trash-items) ·
 [Marker pagination](https://developer.box.com/guides/api-calls/pagination/marker-based) ·
 [File download](https://developer.box.com/reference/get-files-id-content)

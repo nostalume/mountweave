@@ -1,4 +1,4 @@
-# 123 Open source
+# 123 Cloud Drive source
 
 This optional Go 1.24 module connects ordinary 123 Open account files to
 Mountweave. It uses the standard library, Core and its existing private helpers.
@@ -26,6 +26,36 @@ A non-nil failed Driver retains cleanup and must be closed. Successful
 `Core.Install` transfers ownership. Reconstructing a path later can bind another
 ID; the constructor does not establish a directory snapshot or a permanent
 permission observation.
+
+For approved 123 Open applications, `Authorize` issues a token and verifies its
+account UID. Pass the saved UID to require the same account on renewal. The
+host controls secret storage, persistence and token reuse.
+
+`OpenWebsite` mounts a verified website account for browsing and reading.
+The caller supplies an authenticated `WebsiteSession` and releases it on a
+failed open. A successful mount owns its release. The website confirms the
+selected file before its independent HTTPS body is read.
+
+## Website connection
+
+`pan123.OpenWebsite` mounts a verified folder from a protected website session.
+Provide the account, the folder path and the session. A saved `RootID` verifies
+the same folder after reopening. The optional `pan123/cdp` module observes the
+site's directory pages and ordinary download receipts in a dedicated browser
+tab. A successful construction takes ownership of the supplied release function.
+
+The existing `Stat`, `List`, `Open` and Copy source operations apply. The shared
+content client reads the original over HTTPS, separately from the browser
+account, and verifies the listed length and any actual byte-range receipt.
+An expired sign-in requires reconnecting the original account. Availability
+depends on the site's ordinary download eligibility for the selected file.
+
+The browser adapter checks a fresh record for the selected file ID before
+sending one mutation and confirms the same ID afterward. Exact file rename
+works within the original directory and refuses an existing name. A directory
+destination allows the website to choose an available name when moving a file.
+The Driver returns the confirmed name in that directory. Single-file removal
+sends the file to the recycle bin and verifies its trash flag.
 
 ## Existing file API and cost
 

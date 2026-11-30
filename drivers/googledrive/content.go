@@ -91,12 +91,8 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, o core.OpenOpti
 	return d.cleanup.OpenBody(response, wanted, f.Name)
 }
 
-func bodyURL(u *url.URL) bool {
-	return u != nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Opaque == "" && u.Fragment == ""
-}
-
 func apiOrigin(u *url.URL) bool {
-	return u.Scheme == "https" && strings.EqualFold(u.Hostname(), "www.googleapis.com") && (u.Port() == "" || u.Port() == "443")
+	return u.Scheme == "https" && strings.EqualFold(u.Hostname(), ControlHost) && (u.Port() == "" || u.Port() == "443")
 }
 
 // The ordinary no-redirect path performs one authenticated GET. After crossing
@@ -128,7 +124,7 @@ func (d *Driver) body(ctx context.Context, target *url.URL, f item, wanted *core
 		}
 		location := response.Header.Get("Location")
 		next, parseErr := target.Parse(location)
-		if parseErr != nil || location == "" || !bodyURL(next) {
+		if parseErr != nil || location == "" || !httpcontent.IsHTTPS(next) {
 			err = core.Fail(core.InvalidUpstreamResponse, errors.New("invalid native content redirect"))
 		}
 		err = errors.Join(err, d.cleanup.CloseBody(response.Body))

@@ -49,14 +49,8 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	if o.MaxResponseBytes == 0 {
 		o.MaxResponseBytes = 4 << 20
 	}
-	d := &Driver{root: o.RootID, api: *o.Client, limit: o.MaxResponseBytes}
-	if o.ContentClient != nil {
-		d.content = *o.ContentClient
-	}
-	for _, client := range []*http.Client{&d.api, &d.content} {
-		client.Jar = nil
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	}
+	d := &Driver{root: o.RootID, limit: o.MaxResponseBytes,
+		api: httpcontent.IsolatedClient(o.Client), content: httpcontent.IsolatedClient(o.ContentClient)}
 	err := d.confirmRoot(ctx)
 	if err != nil {
 		d.closed.Store(true)

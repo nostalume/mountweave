@@ -35,7 +35,7 @@ func (d *Driver) mutate(ctx context.Context, p core.NativeAddress, method string
 		return core.Change{Effect: core.Unknown}, err
 	}
 	if response.StatusCode == success {
-		return core.Change{Effect: core.Applied}, errors.Join(d.closeBody(response.Body), ctx.Err())
+		return core.Change{Effect: core.Applied}, errors.Join(d.cleanup.CloseControlBody(response.Body), ctx.Err())
 	}
 	if response.StatusCode == http.StatusAccepted {
 		// A 202 grants observation of this operation, not permission to resend it.

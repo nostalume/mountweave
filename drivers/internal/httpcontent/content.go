@@ -255,17 +255,50 @@ func PrivateIOError(err error) error {
 	return ErrPrivateIO
 }
 
-// ControlIOError retains the native cause without the URL wrapper.
-// A transport or cleanup EOF must not signal a successful listing end.
-func ControlIOError(err error) error {
-	var wrapped *url.Error
-	if errors.As(err, &wrapped) {
-		err = wrapped.Err
-	}
+// FailedEOF maps transport and cleanup EOF to an incomplete response, so it
+// cannot terminate enumeration. It preserves the error code and other causes.
+func FailedEOF(err error) error {
 	if errors.Is(err, io.EOF) {
-		return fmt.Errorf("native I/O failed: %v: %w", err, io.ErrUnexpectedEOF)
+		return incompleteResponse{err}
 	}
 	return err
+}
+
+type incompleteResponse struct{ error }
+
+func (e incompleteResponse) Error() string {
+	return e.error.Error() + ": " + io.ErrUnexpectedEOF.Error()
+}
+
+func (e incompleteResponse) Is(target error) bool {
+	return target == io.ErrUnexpectedEOF || target != io.EOF && errors.Is(e.error, target)
+}
+
+func (e incompleteResponse) As(target any) bool { return errors.As(e.error, target) }
+
+// ControlIOError strips URL wrappers and retains independent failure causes.
+func ControlIOError(err error) error {
+	var wrapped *url.Error
+	if !errors.As(err, &wrapped) {
+		return FailedEOF(err)
+	}
+	switch failure := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := failure.Unwrap()
+		clean := make([]error, len(causes))
+		for i, cause := range causes {
+			clean[i] = ControlIOError(cause)
+		}
+		return errors.Join(clean...)
+	case *core.Error:
+		clean := *failure
+		clean.Cause = ControlIOError(failure.Cause)
+		return &clean
+	case interface{ Unwrap() error }:
+		return ControlIOError(failure.Unwrap())
+	default:
+		return ControlIOError(wrapped.Err)
+	}
 }
 
 // ResponseCleanup retains failed closes of HTTP responses owned by a Driver.
@@ -277,6 +310,17 @@ type ResponseCleanup struct {
 type failedResponse struct {
 	body    io.Closer
 	private bool
+}
+
+// OpenDownload handles a terminal HTTP response after the Driver finishes
+// routing the request. Provider failure mapping receives the status alone.
+func (c *ResponseCleanup) OpenDownload(response *http.Response, wanted *core.Range, name string, failure func(int) error) (core.Opened, error) {
+	switch response.StatusCode {
+	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
+		return c.OpenBody(response, wanted, name)
+	default:
+		return core.Opened{}, errors.Join(failure(response.StatusCode), c.CloseBody(response.Body))
+	}
 }
 
 // OpenBody transfers a valid download body to the caller. The Driver retains

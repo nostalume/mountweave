@@ -394,13 +394,16 @@ func TestFolderThroughCore(t *testing.T) {
 	}
 
 	original := core.Path("/export/space % 中.json")
+	trash := core.RemoveOptions{Disposition: core.RemoveTrash, Target: core.RemoveNonDirectory}
 	for _, test := range []struct {
 		address core.Address
 		options core.RemoveOptions
 		code    core.Code
 	}{
-		{online, core.RemoveOptions{}, core.UnsupportedOperation},
-		{core.Path("/export/bad"), core.RemoveOptions{}, core.UnsupportedOperation},
+		{online, trash, core.UnsupportedOperation},
+		{core.Path("/export/bad"), trash, core.UnsupportedOperation},
+		{original, core.RemoveOptions{Disposition: core.RemovePermanent}, core.UnsupportedOperation},
+		{original, core.RemoveOptions{Disposition: core.RemoveTrash, Target: core.RemoveEmptyDirectory}, core.UnsupportedOperation},
 		{core.Path("/export/same"), core.RemoveOptions{}, core.PathAmbiguous},
 		{original, core.RemoveOptions{When: core.IfPresent()}, core.UnsupportedOperation},
 		{original, core.RemoveOptions{Target: core.RemoveNonDirectory}, core.UnsupportedOperation},
@@ -418,7 +421,7 @@ func TestFolderThroughCore(t *testing.T) {
 		core.CodeOf(err) != core.UpstreamFailure || deletes.Load() != 1 {
 		t.Fatalf("asynchronous task was treated as completion: %+v %v", changed, err)
 	}
-	if changed, err := c.Remove(ctx, "reader", original); changed.Effect != core.Applied ||
+	if changed, err := c.Remove(ctx, "reader", original, trash); changed.Effect != core.Applied ||
 		!errors.Is(err, errDeleteClose) || deletes.Load() != 2 || deleteCloses.Load() != 1 {
 		t.Fatalf("response close failure erased confirmed removal: %+v %v", changed, err)
 	}

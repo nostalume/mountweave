@@ -60,6 +60,27 @@ func (s *fixture) control(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"state":false,"code":40140125,"errno":77,"message":"credential was superseded"}`)
 		return
 	}
+	if r.URL.Path == "/open/rb/list" {
+		q := r.URL.Query()
+		if r.Method != http.MethodGet || q.Get("limit") != "1" || len(q) != 2 {
+			http.Error(w, "incorrect recycle read", http.StatusBadRequest)
+			return
+		}
+		switch {
+		case mode == "recycle-denied":
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"state":false,"code":1}`)
+		case q.Get("offset") == "0":
+			fmt.Fprint(w, `{"state":true,"code":0,"data":{"offset":0,"limit":1,"count":"2","rb_pass":0,"807":{"id":"807","file_name":"old.txt","type":"1","file_size":"6","dtime":"unspecified","status":"0","cid":0}}}`)
+		case q.Get("offset") == "1" && mode == "recycle-repeat":
+			fmt.Fprint(w, `{"state":true,"code":0,"data":{"offset":1,"limit":1,"count":"2","807":{"id":"807","file_name":"old.txt","type":"1","file_size":"6","status":"0","cid":0}}}`)
+		case q.Get("offset") == "1":
+			fmt.Fprint(w, `{"state":true,"code":0,"data":{"offset":1,"limit":1,"count":"2","809":{"id":"809","file_name":"old.txt","type":"2","status":"-1","cid":42,"parent_name":"old-parent"}}}`)
+		default:
+			http.Error(w, "incorrect recycle offset", http.StatusBadRequest)
+		}
+		return
+	}
 	if strings.HasSuffix(r.URL.Path, "get_info") {
 		id := r.URL.Query().Get("file_id")
 		typ := "0"
@@ -215,6 +236,95 @@ func (b *badClose) Close() error {
 	}
 	return b.ReadCloser.Close()
 }
+
+type websiteFixture struct {
+	t                      *testing.T
+	account                string
+	lists, reads, releases int
+	canceled               context.CancelFunc
+	body                   *badClose
+}
+
+func (s *websiteFixture) List(_ context.Context, account, parent string, offset int64, limit int) (WebsitePage, error) {
+	s.t.Helper()
+	if account != "account" || offset != 0 {
+		s.t.Fatalf("listing lost its bound account or offset: %q, %d", account, offset)
+	}
+	s.lists++
+	row := WebsiteItem{ID: "1", ParentID: "0", Name: "archive", Directory: true}
+	if parent == "1" {
+		row = WebsiteItem{ID: "10", ParentID: "1", Name: "report", Size: 6}
+	} else if parent != "0" {
+		s.t.Fatalf("listing received wrong directory %q", parent)
+	}
+	return WebsitePage{Account: s.account, ParentID: parent, Limit: int64(limit), Count: 1, Items: []WebsiteItem{row}}, nil
+}
+
+func (s *websiteFixture) Read(_ context.Context, account, parent string, file WebsiteItem) (io.ReadCloser, error) {
+	s.t.Helper()
+	if account != "account" || parent != "1" || file != (WebsiteItem{ID: "10", ParentID: "1", Name: "report", Size: 6}) {
+		s.t.Fatalf("body request lost its binding: %q, %q, %+v", account, parent, file)
+	}
+	s.reads++
+	s.body = &badClose{ReadCloser: io.NopCloser(strings.NewReader("abcdef"))}
+	if s.canceled != nil {
+		s.canceled()
+	}
+	return s.body, nil
+}
+
+func TestWebsiteOriginalBodyBinding(t *testing.T) {
+	ctx := t.Context()
+	s := &websiteFixture{t: t, account: "account"}
+	closeFailure := errors.New("session release temporarily unavailable")
+	opts := WebsiteOptions{Session: s, Account: s.account, RootPath: "/archive", RootID: "9",
+		Release: func() error {
+			s.releases++
+			if s.releases == 1 {
+				return closeFailure
+			}
+			return nil
+		}}
+	if driver, err := OpenWebsite(ctx, opts); driver != nil || !errors.Is(err, ErrWebsiteBindingMismatch) || s.releases != 0 {
+		t.Fatalf("replaced root must leave the session with its caller: %v", err)
+	}
+	opts.RootID = "1"
+	d, err := OpenWebsite(ctx, opts)
+	if err != nil || d.RootID() != "1" {
+		t.Fatalf("bound website mount failed: %v", err)
+	}
+	path := core.NativePath("/report")
+	reads := s.lists
+	if _, err := d.Open(ctx, path, core.OpenOptions{Range: &core.Range{Start: 1, End: 1}}); core.CodeOf(err) != core.UnsupportedOperation || s.lists != reads {
+		t.Fatalf("range must be rejected before a website request: %v", err)
+	}
+	s.account = "different"
+	if opened, err := d.Open(ctx, path, core.OpenOptions{}); !errors.Is(err, ErrWebsiteBindingMismatch) || opened.Body != nil || s.reads != 0 {
+		t.Fatalf("account mismatch reached the body: %v", err)
+	}
+	s.account = "account"
+	opened, err := d.Open(ctx, path, core.OpenOptions{})
+	if err != nil || opened.Length == nil || *opened.Length != 6 {
+		t.Fatalf("whole-file response failed: %+v, %v", opened, err)
+	}
+	data, err := io.ReadAll(opened.Body)
+	if closeErr := opened.Body.Close(); err != nil || closeErr != nil || string(data) != "abcdef" || s.releases != 0 {
+		t.Fatalf("closing the file must preserve the session: %q, %v, %v", data, err, closeErr)
+	}
+	call, cancel := context.WithCancel(ctx)
+	s.canceled = cancel
+	opened, err = d.Open(call, path, core.OpenOptions{})
+	if !errors.Is(err, context.Canceled) || opened.Body != nil || s.body.calls != 1 {
+		t.Fatalf("cancellation must close the acquired body: %+v, %v", opened, err)
+	}
+	if err := d.Close(); !errors.Is(err, closeFailure) {
+		t.Fatalf("failed session release must preserve its error: %v", err)
+	}
+	if err := errors.Join(d.Close(), d.Close()); err != nil || s.releases != 2 {
+		t.Fatalf("session release should retry once and then succeed idempotently: %d, %v", s.releases, err)
+	}
+}
+
 func setup(t *testing.T) (*fixture, *Driver, *core.Core, *core.Mount, Options) {
 	t.Helper()
 	s := &fixture{entered: make(chan struct{}, 4)}
@@ -225,7 +335,7 @@ func setup(t *testing.T) (*fixture, *Driver, *core.Core, *core.Mount, Options) {
 	t.Cleanup(api.Close)
 	base, _ := url.Parse(api.URL)
 	client := &http.Client{Transport: wire(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "proapi.115.com" {
+		if r.URL.Scheme != "https" || r.URL.Host != "proapi.115.com" {
 			return nil, errors.New("control credential recipient changed")
 		}
 		call := r.Clone(r.Context())
@@ -233,7 +343,6 @@ func setup(t *testing.T) (*fixture, *Driver, *core.Core, *core.Mount, Options) {
 		u.Scheme, u.Host = base.Scheme, base.Host
 		call.URL = &u
 		call.Host = ""
-		call.Header.Set("Authorization", "Bearer synthetic")
 		response, err := http.DefaultTransport.RoundTrip(call)
 		if err == nil && s.state() == "close" {
 			s.broken = &badClose{ReadCloser: response.Body, fail: io.EOF}
@@ -241,7 +350,8 @@ func setup(t *testing.T) (*fixture, *Driver, *core.Core, *core.Mount, Options) {
 		}
 		return response, err
 	})}
-	opts := Options{RootID: "1", Client: client, ContentClient: body.Client(), MaxResponseBytes: 4096}
+	opts := Options{RootID: "1", Client: client, ContentClient: body.Client(), MaxResponseBytes: 4096,
+		AccessToken: func(context.Context) (string, error) { return "synthetic", nil }}
 	d, err := Open(context.Background(), opts)
 	if err != nil {
 		t.Fatal(err)
@@ -378,6 +488,67 @@ func TestRootsPagesAndAuthorizedBody(t *testing.T) {
 		}
 	}
 }
+func TestOpenRecyclePages(t *testing.T) {
+	ctx := context.Background()
+	s, sub, c, _, opts := setup(t)
+	if _, err := sub.EnumerateTrash(ctx, core.NativePath("/")); core.CodeOf(err) != core.UnsupportedOperation || s.count("/open/rb/list") != 0 {
+		t.Fatalf("restricted root spool: %v", err)
+	}
+	opts.RootID = "0"
+	root, err := Open(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Install("/personal", root); err != nil {
+		root.Close()
+		t.Fatal(err)
+	}
+	if _, err := root.EnumerateTrash(ctx, core.NativePath("/folder")); core.CodeOf(err) != core.UnsupportedOperation {
+		t.Fatalf("non-root trash: %v", err)
+	}
+	req := core.ListRequest{Query: core.Trash(core.Path("/personal")), CursorTTL: time.Minute, Limit: 1}
+	first, err := c.List(ctx, "tester", req)
+	if err != nil || first.NextCursor == nil || len(first.Items) != 1 {
+		t.Fatalf("first page: %+v, %v", first, err)
+	}
+	item := first.Items[0]
+	if item.Name != "old.txt" || item.Address != (core.Address{}) || item.Kind != core.File || item.Size == nil || *item.Size != 6 ||
+		item.Recycle == nil || item.Recycle.OriginalPath != "/personal/old.txt" || item.Recycle.DeletedAt != nil {
+		t.Fatalf("root recycle file: %+v", item)
+	}
+	req.Cursor = *first.NextCursor
+	second, err := c.List(ctx, "tester", req)
+	if err != nil || second.NextCursor != nil || len(second.Items) != 1 || s.count("/open/rb/list") != 2 {
+		t.Fatalf("final page: %+v, %v", second, err)
+	}
+	item = second.Items[0]
+	if item.Name != "old.txt" || item.Kind != core.Directory || item.Recycle != nil {
+		t.Fatalf("nested historical path was invented: %+v", item)
+	}
+	for _, state := range []struct {
+		mode string
+		code core.Code
+	}{
+		{"recycle-repeat", core.InvalidUpstreamResponse},
+		{"recycle-denied", core.UpstreamAccessDenied},
+	} {
+		s.set(state.mode)
+		it, err := root.EnumerateTrash(ctx, core.NativePath("/"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = it.Next(ctx, 1); err == nil {
+			_, err = it.Next(ctx, 1)
+		}
+		if core.CodeOf(err) != state.code {
+			t.Errorf("%s: %v", state.mode, err)
+		}
+		if err := it.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 func TestNativeFailuresDoNotBecomeMissingOrEOF(t *testing.T) {
 	s, d, c, _, opts := setup(t)
 	ctx := context.Background()

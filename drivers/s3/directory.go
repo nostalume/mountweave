@@ -16,7 +16,7 @@ func (d *Driver) OpenDirectory(ctx context.Context, p core.NativeAddress) (core.
 	if err != nil {
 		return nil, err
 	}
-	iter.files = make(map[string]core.Metadata)
+	iter.children = make(map[string]core.Kind)
 	return &directoryScope{iterator: iter}, nil
 }
 
@@ -24,17 +24,17 @@ func (s *directoryScope) OpenFile(ctx context.Context, name string) (core.Opened
 	if s.closed || !s.done || !core.ValidName(name) {
 		return core.Opened{}, core.Fail(core.InvalidRequest, nil)
 	}
-	meta, exists := s.files[name]
+	kind, exists := s.children[name]
 	if !exists {
 		return core.Opened{}, core.Fail(core.NotFound, nil)
 	}
-	if meta.Kind != core.File {
+	if kind != core.File {
 		return core.Opened{}, core.Fail(core.NotFile, nil)
 	}
 	if err := s.driver.admit(ctx, core.NativePath("/"+name)); err != nil {
 		return core.Opened{}, err
 	}
-	return s.driver.get(ctx, s.prefix+name, name, nil)
+	return s.driver.get(ctx, s.prefix+name, name, nil, core.ReadSelection{})
 }
 
 var _ core.DirectoryReader = (*Driver)(nil)

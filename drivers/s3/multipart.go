@@ -81,18 +81,6 @@ func (d *Driver) cancelMultipart(ctx context.Context, key, id string, terminal b
 	return errors.Join(core.Fail(core.UpstreamFailure, errors.New("multipart retirement is unresolved")), translate(abortErr), translate(listErr))
 }
 
-func inputError(err error) error {
-	switch {
-	case errors.Is(err, upload.ErrCapacity), errors.Is(err, upload.ErrParts):
-		return core.Fail(core.CapacityExceeded, err)
-	case errors.Is(err, upload.ErrSize):
-		return core.Fail(core.InvalidRequest, err)
-	case errors.Is(err, upload.ErrRead):
-		return core.Fail(core.InvalidUpstreamResponse, err)
-	default:
-		return err
-	}
-}
 func (d *Driver) Publish(ctx context.Context, p core.NativeAddress, input io.Reader, length *int64, options core.PublicationOptions) (core.Change, error) {
 	return d.bufferedWrite(ctx, p, input, length, options)
 }
@@ -157,12 +145,12 @@ func (d *Driver) bufferedWrite(ctx context.Context, p core.NativeAddress, input 
 	if length != nil && *length <= d.opts.PartSize {
 		lease, e := d.buffer.Acquire(ctx, max(1, *length), 1)
 		if e != nil {
-			return result, inputError(e)
+			return result, upload.MultipartInputError(e)
 		}
 		defer lease.Release()
 		data := lease.Buffer()[:int(*length)]
 		if err = upload.ReadExact(ctx, input, data); err != nil {
-			return result, inputError(err)
+			return result, upload.MultipartInputError(err)
 		}
 		if err = ctx.Err(); err != nil {
 			return

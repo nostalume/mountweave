@@ -49,9 +49,7 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 		o.MaxResponseBytes = 4 << 20
 	}
 	d := &Driver{base: strings.TrimRight(endpoint.String(), "/") + "/emby", userRoute: "/Users/" + url.PathEscape(o.UserID),
-		root: o.RootID, client: *o.Client, limit: o.MaxResponseBytes}
-	d.client.Jar = nil
-	d.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		root: o.RootID, client: httpcontent.IsolatedClient(o.Client), limit: o.MaxResponseBytes}
 	err = d.confirmRoot(ctx)
 	if err != nil {
 		d.closed.Store(true)

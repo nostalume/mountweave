@@ -1,8 +1,10 @@
-// Package httpwire contains shared HTTP representation parsing, not file execution.
+// Package httpwire shares HTTP representation parsing and response framing.
 package httpwire
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -72,4 +74,31 @@ func ParseRange(h http.Header) (*core.Range, error) {
 		return nil, core.Fail(core.InvalidRange, nil)
 	}
 	return &r, nil
+}
+
+func LengthHeader(h http.Header, length *int64) {
+	if length != nil {
+		h.Set("Content-Length", strconv.FormatInt(*length, 10))
+	}
+}
+
+// WriteBody streams an already-opened representation. The adapters own how
+// they observe errors and whether to abort a committed response.
+func WriteBody(w http.ResponseWriter, opened core.Content) (copyErr, closeErr error) {
+	status := http.StatusOK
+	if r := opened.Range; r != nil {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.Start, r.End, r.Total))
+		status = http.StatusPartialContent
+	}
+	w.WriteHeader(status)
+	_, copyErr = io.Copy(w, opened.Body)
+	return copyErr, opened.Body.Close()
+}
+
+// RangeErrorHeader reports a known total for a response already classified as 416.
+func RangeErrorHeader(h http.Header, err error) {
+	var failure *core.Error
+	if errors.As(err, &failure) && failure.Total != nil {
+		h.Set("Content-Range", "bytes */"+strconv.FormatInt(*failure.Total, 10))
+	}
 }

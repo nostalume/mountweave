@@ -15,19 +15,6 @@ import (
 	"github.com/nostalume/mountweave/drivers/internal/upload"
 )
 
-func inputError(err error) error {
-	switch {
-	case errors.Is(err, upload.ErrCapacity):
-		return core.Fail(core.CapacityExceeded, err)
-	case errors.Is(err, upload.ErrSize):
-		return core.Fail(core.InvalidRequest, err)
-	case errors.Is(err, upload.ErrRead):
-		return core.Fail(core.InvalidUpstreamResponse, err)
-	default:
-		return err
-	}
-}
-
 // Create borrows known-length input and creates exclusively. Small files use
 // one content PUT; large files publish through the final session request.
 func (d *Driver) Create(ctx context.Context, target core.NativeAddress, input io.Reader, length *int64) (core.Change, error) {
@@ -91,7 +78,7 @@ func (a *writeAttempt) run(ctx context.Context) (core.Change, error) {
 	}
 	lease, e := d.buffer.Acquire(ctx, chunk, 1)
 	if e != nil {
-		return core.Change{Effect: core.Unchanged}, inputError(e)
+		return core.Change{Effect: core.Unchanged}, upload.InputError(e)
 	}
 	defer lease.Release()
 	a.lease = lease
@@ -117,7 +104,7 @@ func (a *writeAttempt) content(ctx context.Context) (result core.Change, err err
 		err = upload.ReadExact(ctx, input, data)
 	}
 	if err != nil {
-		return result, inputError(err)
+		return result, upload.InputError(err)
 	}
 	err = a.lease.Send(ctx, func() error {
 		if err := a.beforeComplete(ctx); err != nil {
@@ -207,9 +194,9 @@ func (a *writeAttempt) Deliver(ctx context.Context) (upload.Delivery, error) {
 		if a.session.FinalAttempted {
 			result.Effect = core.Unknown
 		} else {
-			return upload.Delivery{}, inputError(e)
+			return upload.Delivery{}, upload.InputError(e)
 		}
-		err = inputError(e)
+		err = upload.InputError(e)
 	}
 	if a.continuation != nil && a.session.Gone && !a.state.Publishing {
 		err = errors.Join(err, a.save(context.WithoutCancel(ctx), writeRecord{Kind: "expired"}))

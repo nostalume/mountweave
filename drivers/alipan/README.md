@@ -32,6 +32,10 @@ and ongoing refresh ownership. A rejected core.Install leaves the driver with th
 After installation, retirement closes the driver and waits for its credential
 writer. Clients and transports are borrowed and are never closed by the driver.
 
+Authorization.VerifyRoot checks an existing mount against a newly issued scan
+authorization before the host publishes it. It uses the access token with the
+official control endpoint. The host holds the saved grant and its write lease.
+
 ## Directory reads
 
 OpenDirectory supplies core.DirectoryScope with one bound parent ID. Complete
@@ -80,6 +84,7 @@ The Driver implements these existing optional capabilities:
 | DirectoryMaker | New directory with native name-conflict checking |
 | FileCreator | Known-length new file, when upload options are configured |
 | Remover | Files only |
+| DispositionRemover | Explicit single-file recycling with write authorization |
 | SubtreeRemover | Explicit RemoveTree subtree scope, native directory-ID deletion and completion query |
 | Relocator | Same-parent file/directory rename; same-name file move to another parent |
 | FilePublisher / scoped ChildRemover | Unsupported |
@@ -128,6 +133,25 @@ and returns Unknown; remote deletion may continue. The native task ID remains in
 the internal error cause for host diagnosis, not public wire responses. Native
 execution returns a root receipt; client plan budgets do not cap native descendants.
 There is no new public upload session or durable multipart resume API.
+
+## Website publication
+
+For website access, the host supplies an authenticated page through `Website`
+and controls its lifetime until a Driver opens successfully. `Website.Account`
+checks the account and resource drive. `WebsiteAccount.Open` binds one folder
+for metadata, listing and original-file reads. Keep the verified account,
+drive and folder together when reopening a saved mount.
+
+`WebsiteAccount.OpenWritable` enables known-length exclusive file creation,
+directory creation, file rename and move within the mounted tree, and file
+recycling by native ID. Native relocation is exclusive. Folder relocation,
+directory removal, and conditional move or removal remain unavailable.
+
+The driver requires a separate staging folder on the same resource drive and a
+bounded upload buffer. `Core.Write` and the `core.Publish(core.IfAbsent())` policy
+upload to a unique staging name before claiming the final name with the website's
+v2 move. An uncertain move is checked by file ID. A staging object is kept if
+its move may still complete.
 
 ## Rotating credentials
 
@@ -219,6 +243,5 @@ unverified.
 The native contract was inspected in Alibaba's official
 [SDK at revision 66cdb2679e9cbacd7f682e43e784cf481f200a5a](https://github.com/alibaba/aliyunpan-ios-sdk/tree/66cdb2679e9cbacd7f682e43e784cf481f200a5a/Sources/AliyunpanSDK).
 The module identity is github.com/nostalume/mountweave/drivers/alipan.
-The relative replace is for checkout development only. This working-tree upload
-implementation requires the matching core revision containing the shared internal
-chunker; it is not yet part of the published v0.1.0 modules.
+The relative `replace` is for checkout development. Consumers of this module
+use the Core version declared in `go.mod`.

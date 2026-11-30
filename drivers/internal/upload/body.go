@@ -1,9 +1,13 @@
 package upload
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"math"
+	"mime/multipart"
+	"net/http"
 	"sync"
 
 	core "github.com/nostalume/mountweave"
@@ -123,4 +127,42 @@ func (b *Body) Finish() (bool, error) {
 func (b *Body) Close() error {
 	_, err := b.Finish()
 	return err
+}
+
+// MultipartRequest frames a single streamed file. A nil length uses an
+// unknown Content-Length. Closing the request body closes the supplied body.
+func MultipartRequest(ctx context.Context, target string, fields [][2]string, fieldName, name string, body io.ReadCloser, length *int64) (*http.Request, error) {
+	var framing bytes.Buffer
+	form := multipart.NewWriter(&framing)
+	for _, field := range fields {
+		if err := form.WriteField(field[0], field[1]); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := form.CreateFormFile(fieldName, name); err != nil {
+		return nil, err
+	}
+	prefix := framing.Len()
+	if err := form.Close(); err != nil {
+		return nil, err
+	}
+	frame := framing.Bytes()
+	payload := struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(frame[:prefix]), body, bytes.NewReader(frame[prefix:])), body}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, payload)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	req.ContentLength = -1
+	if length != nil {
+		overhead := int64(len(frame))
+		if *length > math.MaxInt64-overhead {
+			return nil, core.Fail(core.CapacityExceeded, nil)
+		}
+		req.ContentLength = overhead + *length
+	}
+	return req, nil
 }

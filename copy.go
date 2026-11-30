@@ -94,11 +94,7 @@ func (c *Core) copyContent(ctx context.Context, principal Principal, at *locatio
 
 func copyOpened(ctx context.Context, opened Content, publish func(io.Reader, *int64) (Change, error)) (change Change, err error) {
 	change.Effect = Unchanged
-	defer func() {
-		if cause := ctx.Err(); cause != nil && !errors.Is(err, cause) {
-			err = errors.Join(err, cause)
-		}
-	}()
+	defer func() { err = observedCause(ctx, err) }()
 	defer func() {
 		if closeErr := opened.Body.Close(); closeErr != nil {
 			err = errors.Join(err, &OperationError{Side: SourceSide, Phase: ReadPhase, Cause: closeErr})

@@ -20,6 +20,7 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/drivers/internal/httpcontent"
 	"github.com/nostalume/mountweave/drivers/internal/upload"
 )
 
@@ -170,7 +171,7 @@ func (d *Driver) ancestors(ctx context.Context, p core.NativeAddress) error {
 	key := d.prefix
 	for _, part := range parts[:len(parts)-1] {
 		key += part
-		meta, err := d.statKey(ctx, key, part)
+		meta, err := d.statKey(ctx, key, part, "")
 		if err != nil {
 			return err
 		}
@@ -265,8 +266,8 @@ func (d *Driver) directoryAt(ctx context.Context, p core.NativeAddress) (bool, e
 	}
 	return d.hasDirectory(ctx, d.key(p))
 }
-func (d *Driver) statKey(ctx context.Context, key, n string, versions ...core.Version) (core.Metadata, error) {
-	meta, err := d.head(ctx, key, n, versions...)
+func (d *Driver) statKey(ctx context.Context, key, n string, version core.Version) (core.Metadata, error) {
+	meta, err := d.head(ctx, key, n, version)
 	if err != nil && core.CodeOf(err) != core.NotFound {
 		return core.Metadata{}, err
 	}
@@ -283,11 +284,8 @@ func (d *Driver) statKey(ctx context.Context, key, n string, versions ...core.Ve
 	return meta, err
 }
 
-func (d *Driver) head(ctx context.Context, key, n string, versions ...core.Version) (core.Metadata, error) {
-	request := &sdk.HeadObjectInput{Bucket: aws.String(d.bucket), Key: aws.String(key)}
-	if len(versions) == 1 && versions[0] != "" {
-		request.VersionId = aws.String(string(versions[0]))
-	}
+func (d *Driver) head(ctx context.Context, key, n string, version core.Version) (core.Metadata, error) {
+	request := &sdk.HeadObjectInput{Bucket: aws.String(d.bucket), Key: aws.String(key), VersionId: optionalString(string(version))}
 	out, err := d.client.HeadObject(ctx, request)
 	if err != nil {
 		return core.Metadata{}, translate(err)
@@ -382,10 +380,10 @@ type iterator struct {
 	delimiter, after string
 	keys             bool
 	done, closed     bool
-	files            map[string]core.Metadata
+	children         map[string]core.Kind
 }
 
-func (i *iterator) Close() error { i.closed = true; i.files = nil; return nil }
+func (i *iterator) Close() error { i.closed = true; i.children = nil; return nil }
 func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -463,12 +461,12 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 		}
 		items = append(items, core.Metadata{Name: n, Kind: kind})
 	}
-	if i.files != nil {
+	if i.children != nil {
 		for _, meta := range items {
-			if _, exists := i.files[meta.Name]; exists {
+			if _, exists := i.children[meta.Name]; exists {
 				return nil, core.Fail(core.PathAmbiguous, nil)
 			}
-			i.files[meta.Name] = meta
+			i.children[meta.Name] = meta.Kind
 		}
 	}
 	i.marker = next
@@ -477,15 +475,6 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 		return items, io.EOF
 	}
 	return items, nil
-}
-func rangeHeader(r *core.Range) string {
-	if r.Suffix {
-		return fmt.Sprintf("bytes=-%d", r.Start)
-	}
-	if r.End < 0 {
-		return fmt.Sprintf("bytes=%d-", r.Start)
-	}
-	return fmt.Sprintf("bytes=%d-%d", r.Start, r.End)
 }
 func (d *Driver) Open(ctx context.Context, p core.NativeAddress, options core.OpenOptions) (core.Opened, error) {
 	if options.Mode == core.LiveEdit {
@@ -528,11 +517,7 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, options core.Op
 	return d.get(ctx, key, name(p), wanted, options.Selection)
 }
 
-func (d *Driver) get(ctx context.Context, key, leaf string, wanted *core.Range, selections ...core.ReadSelection) (core.Opened, error) {
-	var selection core.ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
-	}
+func (d *Driver) get(ctx context.Context, key, leaf string, wanted *core.Range, selection core.ReadSelection) (core.Opened, error) {
 	match, none, err := nativeCondition(selection.When, true)
 	if err != nil {
 		return core.Opened{}, err
@@ -540,13 +525,9 @@ func (d *Driver) get(ctx context.Context, key, leaf string, wanted *core.Range, 
 	if selection.Version == "null" {
 		return core.Opened{}, core.Fail(core.UnsupportedOperation, nil)
 	}
-	input := &sdk.GetObjectInput{Bucket: aws.String(d.bucket), Key: aws.String(key)}
-	input.IfMatch, input.IfNoneMatch = match, none
-	if selection.Version != "" {
-		input.VersionId = aws.String(string(selection.Version))
-	}
-	if wanted != nil {
-		input.Range = aws.String(rangeHeader(wanted))
+	input := &sdk.GetObjectInput{
+		Bucket: aws.String(d.bucket), Key: aws.String(key), IfMatch: match, IfNoneMatch: none,
+		VersionId: optionalString(string(selection.Version)), Range: optionalString(httpcontent.Header(wanted)),
 	}
 	out, err := d.client.GetObject(ctx, input, func(o *sdk.Options) { o.APIOptions = append(o.APIOptions, awsmiddleware.AddRawResponseToMetadata) })
 	if err != nil {

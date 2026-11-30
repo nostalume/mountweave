@@ -77,7 +77,8 @@ Separate small calls can refetch stripes; sequential Body retains its original
 streaming window and fast path. Replacement atomically switches
 the name to a new generation; deletion unlinks the name. Both leave old readers
 usable until Close. Logical success does not claim physical garbage collection.
-Remove is nonrecursive and refuses nonempty directories; Move does not overwrite.
+Remove is nonrecursive and refuses nonempty directories. Explicit permanent
+removal uses the same transaction. Pool has no recycle bin. Move does not overwrite.
 File evidence uses the immutable generation as a strong validator in the
 `pool-generation` domain. Publish, Remove and Move compare the selected conditions
 inside the same manifest transaction as their effects; finite sets and paired

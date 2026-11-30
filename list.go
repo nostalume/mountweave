@@ -21,6 +21,14 @@ type Iterator interface {
 	Close() error
 }
 
+// TrashLister optionally enumerates recycled entries of the prepared tree
+// root. Metadata.Name is a single name. Metadata.Recycle carries any original
+// path and deletion time proved for the same native item. Drivers validate
+// native identity and membership in the selected scope; native IDs stay private.
+type TrashLister interface {
+	EnumerateTrash(context.Context, NativeAddress) (Iterator, error)
+}
+
 type ListRequest struct {
 	When  Condition
 	Query Query
@@ -31,6 +39,8 @@ type ListRequest struct {
 	CursorTTL time.Duration
 }
 
+// Page contains observations. A Trash query returns entries without live
+// addresses. Recycle holds any verified historical location or deletion time.
 type Page struct {
 	Items           []Entry    `json:"items"`
 	NextCursor      *string    `json:"next_cursor"`
@@ -78,7 +88,7 @@ func (c *Core) List(ctx context.Context, p Principal, r ListRequest) (Page, erro
 	if err := r.When.Validate(); err != nil {
 		return Page{}, err
 	}
-	if !r.When.Empty() && r.Query.address.Namespace() != TreeNamespace {
+	if !r.When.Empty() && (r.Query.trash || r.Query.address.Namespace() != TreeNamespace) {
 		return Page{}, Fail(UnsupportedOperation, nil)
 	}
 	if r.Cursor != "" {
@@ -88,7 +98,7 @@ func (c *Core) List(ctx context.Context, p Principal, r ListRequest) (Page, erro
 		if !s.matches(p, r) {
 			return Page{}, Fail(CursorUnavailable, nil)
 		}
-		if err := c.authorize(ctx, p, ListAction, r.Query.address); err != nil {
+		if err := c.authorizeListCursor(ctx, p, r.Query, s); err != nil {
 			return Page{}, err
 		}
 		return s.next(ctx, r.Cursor, r.When)
@@ -106,9 +116,47 @@ func (c *Core) List(ctx context.Context, p Principal, r ListRequest) (Page, erro
 	return s.next(ctx, "", Condition{})
 }
 
+func (q Query) action() Action {
+	if q.trash {
+		return TrashListAction
+	}
+	return ListAction
+}
+
+func trashRoot(at *location) bool {
+	return at != nil && at.prefix == at.mount.path && at.path == "/"
+}
+
+func (c *Core) authorizeListCursor(ctx context.Context, p Principal, query Query, s *session) error {
+	if !query.trash {
+		return c.authorize(ctx, p, ListAction, query.address)
+	}
+	if err := c.authorizeChecked(ctx, p, TrashListAction, query.address); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	at, _, err := c.resolveRequestLocked(ctx, query.address)
+	inScope := trashRoot(at)
+	sameBinding := inScope && c.validAtLocked(at) && (s == nil || at.binding == s.binding)
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !inScope {
+		if s != nil {
+			return Fail(CursorUnavailable, nil)
+		}
+		return Fail(InvalidRequest, errors.New("recycle bin requires a primary mount root"))
+	}
+	if !sameBinding {
+		return Fail(CursorUnavailable, nil)
+	}
+	return ctx.Err()
+}
+
 func (c *Core) beginList(ctx context.Context, p Principal, query Query, limit int, ttl time.Duration, when Condition) (*session, error) {
-	target := query.address
-	if err := c.authorizeChecked(ctx, p, ListAction, target); err != nil {
+	target, action := query.address, query.action()
+	if err := c.authorizeChecked(ctx, p, action, target); err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
@@ -117,11 +165,22 @@ func (c *Core) beginList(ctx context.Context, p Principal, query Query, limit in
 	if err != nil {
 		return nil, err
 	}
+	var trash TrashLister
+	if query.trash {
+		if !trashRoot(at) {
+			return nil, Fail(InvalidRequest, errors.New("recycle bin requires a primary mount root"))
+		}
+		var ok bool
+		trash, ok = at.mount.driver.(TrashLister)
+		if !ok {
+			return nil, Fail(UnsupportedOperation, nil)
+		}
+	}
 	if at != nil {
 		if !at.validExtent() {
 			return nil, Fail(InvalidPath, nil)
 		}
-		if err = c.authorizeBinding(ctx, p, ListAction, at); err != nil {
+		if err = c.authorizeBinding(ctx, p, action, at); err != nil {
 			return nil, err
 		}
 	}
@@ -165,7 +224,9 @@ func (c *Core) beginList(ctx context.Context, p Principal, query Query, limit in
 	c.mu.Unlock()
 	s.timer = time.AfterFunc(time.Until(s.expires), s.invalidate)
 	call, end := requestScope(ctx, s.life)
-	if u != nil {
+	if trash != nil {
+		s.iter, err = trash.EnumerateTrash(call, u.native())
+	} else if u != nil {
 		native := NativeChildren(u.native())
 		if target.namespace == KeyNamespace {
 			native = NativeKeys(u.path, query.delimiter)
@@ -250,9 +311,9 @@ func (s *session) validLocked() bool {
 
 // advance owns only native progress and projection, under the session lock.
 func (s *session) advance(ctx context.Context) (Page, bool, error) {
-	call, end := requestScope(ctx, s.life)
-	defer end()
 	if len(s.pending) == 0 && !s.eof {
+		call, end := requestScope(ctx, s.life)
+		defer end()
 		batch, err := s.iter.Next(call, s.limit)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return Page{}, false, err
@@ -263,13 +324,19 @@ func (s *session) advance(ctx context.Context) (Page, bool, error) {
 		s.pending = batch
 		s.eof = errors.Is(err, io.EOF)
 	}
-	page := Page{Items: make([]Entry, 0, min(s.limit, len(s.pending)))}
+	n := min(s.limit, len(s.pending))
+	page := Page{Items: make([]Entry, n)}
 	root := s.query.address
 	room := childRoom(root.value)
-	for len(s.pending) > 0 && len(page.Items) < s.limit {
-		meta := s.pending[0]
-		s.pending[0] = Metadata{}
-		s.pending = s.pending[1:]
+	for i, meta := range s.pending[:n] {
+		if s.query.trash {
+			entry, err := projectRecycled(root.value, meta)
+			if err != nil {
+				return Page{}, false, err
+			}
+			page.Items[i] = entry
+			continue
+		}
 		var target Address
 		if root.namespace == TreeNamespace {
 			if !ValidName(meta.Name) || len(meta.Name) > room {
@@ -301,8 +368,10 @@ func (s *session) advance(ctx context.Context) (Page, bool, error) {
 		if s.mount == nil {
 			entry.Virtual = true
 		}
-		page.Items = append(page.Items, entry)
+		page.Items[i] = entry
 	}
+	clear(s.pending[:n])
+	s.pending = s.pending[n:]
 	if len(s.pending) == 0 {
 		s.pending = nil
 	}
@@ -313,6 +382,42 @@ func (s *session) advance(ctx context.Context) (Page, bool, error) {
 		}
 	}
 	return page, more, nil
+}
+
+func projectRecycled(root string, meta Metadata) (Entry, error) {
+	if !ValidName(meta.Name) {
+		return Entry{}, Fail(UnrepresentableName, nil)
+	}
+	meta.Evidence = Evidence{}
+	entry, err := project(Address{}, meta)
+	if err != nil {
+		return Entry{}, err
+	}
+	entry.Name = meta.Name
+	if meta.Recycle == nil {
+		return entry, nil
+	}
+	recycle := *meta.Recycle
+	if original := recycle.OriginalPath; original != "" {
+		if original == "/" || ValidatePath(original) != nil || original[strings.LastIndexByte(original, '/')+1:] != meta.Name {
+			return Entry{}, Fail(InvalidUpstreamResponse, errors.New("invalid original recycle path"))
+		}
+		recycle.OriginalPath = joinPath(root, original)
+		if !pathExtent(recycle.OriginalPath) {
+			return Entry{}, Fail(UnrepresentableName, nil)
+		}
+	}
+	if recycle.DeletedAt != nil {
+		at := recycle.DeletedAt.UTC()
+		if year := at.Year(); year < 1 || year > 9999 {
+			return Entry{}, Fail(InvalidUpstreamResponse, errors.New("invalid recycle deletion time"))
+		}
+		recycle.DeletedAt = &at
+	}
+	if recycle.OriginalPath != "" || recycle.DeletedAt != nil {
+		entry.Recycle = &recycle
+	}
+	return entry, nil
 }
 
 // publish commits progress and replay aliases atomically with invalidation.
@@ -343,10 +448,11 @@ func (s *session) publish(token string, page Page, more bool) (Page, error) {
 	}
 	if token != "" {
 		c.tokens[token] = s
-		s.replay = clonePage(page)
 	}
 	c.mu.Unlock()
-	if !more && token == "" {
+	if token != "" {
+		s.replay = clonePage(page)
+	} else if !more {
 		s.invalidate()
 	}
 	return page, nil
@@ -408,26 +514,33 @@ func (s *session) invalidate() {
 
 func (s *session) cleanupError() error { s.mu.Lock(); defer s.mu.Unlock(); return s.closeErr }
 
+func waitForCursors(ctx context.Context, cursors []*session, err error) error {
+	for _, s := range cursors {
+		select {
+		case <-s.cleaned:
+			err = errors.Join(err, s.cleanupError())
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
+	}
+	return err
+}
+
 func clonePage(p Page) Page {
-	q := Page{Items: make([]Entry, len(p.Items))}
+	q := Page{
+		Items:           make([]Entry, len(p.Items)),
+		NextCursor:      copyPointer(p.NextCursor),
+		CursorExpiresAt: copyPointer(p.CursorExpiresAt),
+	}
 	copy(q.Items, p.Items)
 	for i := range q.Items {
-		if q.Items[i].Size != nil {
-			n := *q.Items[i].Size
-			q.Items[i].Size = &n
+		entry := &q.Items[i]
+		entry.Size = copyPointer(entry.Size)
+		entry.ModifiedAt = copyPointer(entry.ModifiedAt)
+		if recycle := copyPointer(entry.Recycle); recycle != nil {
+			recycle.DeletedAt = copyPointer(recycle.DeletedAt)
+			entry.Recycle = recycle
 		}
-		if q.Items[i].ModifiedAt != nil {
-			t := *q.Items[i].ModifiedAt
-			q.Items[i].ModifiedAt = &t
-		}
-	}
-	if p.NextCursor != nil {
-		v := *p.NextCursor
-		q.NextCursor = &v
-	}
-	if p.CursorExpiresAt != nil {
-		v := *p.CursorExpiresAt
-		q.CursorExpiresAt = &v
 	}
 	return q
 }
@@ -461,7 +574,7 @@ func (c *Core) CheckCursor(ctx context.Context, p Principal, r ListRequest) erro
 		return err
 	}
 	if r.Cursor == "" {
-		return c.authorize(ctx, p, ListAction, r.Query.address)
+		return c.authorizeListCursor(ctx, p, r.Query, nil)
 	}
 	c.mu.Lock()
 	s := c.tokens[r.Cursor]
@@ -470,7 +583,7 @@ func (c *Core) CheckCursor(ctx context.Context, p Principal, r ListRequest) erro
 	if !valid {
 		return Fail(CursorUnavailable, nil)
 	}
-	return c.authorize(ctx, p, ListAction, r.Query.address)
+	return c.authorizeListCursor(ctx, p, r.Query, s)
 }
 
 // ReleaseCursor closes an owned enumeration, including in-flight work. A revoked

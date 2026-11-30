@@ -32,6 +32,8 @@ func identity(_ context.Context, token string) (core.Principal, error) {
 		return "writer", nil
 	case "read-token":
 		return "reader", nil
+	case "denied-token":
+		return "denied", nil
 	case "manage-token":
 		return "manager", nil
 	case "view-token":
