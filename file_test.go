@@ -28,10 +28,7 @@ func TestBoundObjectAcrossPublicationAndAuthority(t *testing.T) {
 		return allow(ctx, p, a, address)
 	}})
 	defer closeCore(t, c)
-	d, err := local.New(root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 128})
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 128})
 	m := installCopyMount(t, c, "/files", d)
 	if err := c.BindAlias(ctx, "/view", m, "/"); err != nil {
 		t.Fatal(err)
@@ -125,10 +122,7 @@ func TestLiveEditAndOrderedNames(t *testing.T) {
 		return allow(ctx, p, a, address)
 	}})
 	defer closeCore(t, c)
-	d, err := local.New(root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 128})
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 128})
 	installCopyMount(t, c, "/files", d)
 	scope, reserve := orderFixture(t, ctx, 4)
 	defer scope.Stop()
@@ -344,10 +338,7 @@ func TestOrderedEditPartialCancellationAndCleanup(t *testing.T) {
 	defer cancel()
 	root := t.TempDir()
 	write(t, root, "item", []byte("base"))
-	native, err := local.New(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	native := newLocal(t, root)
 	d := &partialEditDriver{Driver: native, fault: errors.New("lost native acknowledgment")}
 	c := newCore(t, core.Options{})
 	defer closeCore(t, c)

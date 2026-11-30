@@ -188,12 +188,9 @@ func (d *Driver) Close() error {
 }
 
 func (d *Driver) Stat(ctx context.Context, p core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
-	if len(selections) > 1 {
-		return core.Metadata{}, core.Fail(core.InvalidRequest, nil)
-	}
-	var selection core.ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
+	selection, selectionErr := core.ParseReadSelection(selections)
+	if selectionErr != nil {
+		return core.Metadata{}, selectionErr
 	}
 	if selection.Version != "" {
 		return core.Metadata{}, core.Fail(core.UnsupportedOperation, nil)
@@ -248,7 +245,7 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, o core.OpenOpti
 		return core.Opened{}, err
 	}
 	u, err := url.Parse(download.URL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
+	if err != nil || !httpcontent.IsHTTPS(u) {
 		return core.Opened{}, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid WPS download address"))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -263,12 +260,9 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, o core.OpenOpti
 	if err != nil {
 		return core.Opened{}, errors.Join(exchangeFailure(httpcontent.PrivateIOError(err)), ctx.Err())
 	}
-	switch response.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		return d.cleanup.OpenBody(response, o.Range, file.Name)
-	default:
-		return core.Opened{}, errors.Join(upstream(response.StatusCode, 0), d.cleanup.CloseBody(response.Body))
-	}
+	return d.cleanup.OpenDownload(response, o.Range, file.Name, func(status int) error {
+		return upstream(status, 0)
+	})
 }
 
 var _ core.Driver = (*Driver)(nil)

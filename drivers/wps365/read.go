@@ -61,33 +61,20 @@ func (d *Driver) children(ctx context.Context, parent, token string, n int) ([]i
 }
 
 type listing struct {
-	d             *Driver
-	parent, token string
-	seen          map[string]struct{}
-	done          bool
+	d      *Driver
+	parent string
+	tokens childscan.PageTokens
 }
 
 func (l *listing) next(ctx context.Context, n int) ([]item, error) {
-	if l.done {
+	if l.tokens.Done {
 		return nil, io.EOF
 	}
-	items, token, err := l.d.children(ctx, l.parent, l.token, n)
+	items, token, err := l.d.children(ctx, l.parent, l.tokens.Current, n)
 	if err != nil {
 		return nil, err
 	}
-	if token == "" {
-		l.done, l.seen = true, nil
-		return items, io.EOF
-	}
-	if _, repeated := l.seen[token]; repeated {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("WPS repeated a page token"))
-	}
-	if l.seen == nil {
-		l.seen = make(map[string]struct{})
-	}
-	l.token = token
-	l.seen[token] = struct{}{}
-	return items, nil
+	return childscan.TokenPage(&l.tokens, token, items, "WPS repeated a page token")
 }
 
 func (d *Driver) resolve(ctx context.Context, path string) (item, error) {
@@ -183,7 +170,7 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 func (i *iterator) Close() error {
 	i.cancel()
 	i.mu.Lock()
-	i.seen = nil
+	i.tokens = childscan.PageTokens{}
 	i.mu.Unlock()
 	return nil
 }

@@ -69,14 +69,19 @@ func projectMetadata(p Address, m Metadata, leaf bool) (Entry, error) {
 	e.Kind = m.Kind
 	e.Evidence = m.Evidence
 	e.Virtual = false
-	if m.Size != nil {
-		n := *m.Size
-		e.Size = &n
-	}
+	e.Size = copyPointer(m.Size)
 	if m.ModifiedAt != nil {
 		e.ModifiedAt = &modifiedAt
 	}
 	return e, nil
+}
+
+func copyPointer[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	value := *p
+	return &value
 }
 
 func validateMetadata(m Metadata, prefix, leaf bool) (time.Time, error) {
@@ -121,12 +126,9 @@ func (c *Core) inspect(ctx context.Context, p Principal, action Action, target A
 		return Entry{}, err
 	}
 	defer turn.finish(false)
-	if len(selections) > 1 {
-		return Entry{}, Fail(InvalidRequest, nil)
-	}
-	var selection ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
+	selection, err := ParseReadSelection(selections)
+	if err != nil {
+		return Entry{}, err
 	}
 	if err := selection.When.Validate(); err != nil {
 		return Entry{}, err

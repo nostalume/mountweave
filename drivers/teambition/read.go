@@ -228,7 +228,7 @@ func (d *Driver) Open(ctx context.Context, address core.NativeAddress, o core.Op
 		return core.Opened{}, core.Fail(core.UnsupportedOperation, errors.New("Teambition did not grant a project file download"))
 	}
 	u, err := url.Parse(grant.DownloadURL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.Opaque != "" {
+	if err != nil || !httpcontent.IsHTTPS(u) {
 		return core.Opened{}, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Teambition download grant"))
 	}
 	wanted := httpcontent.Header(o.Range)

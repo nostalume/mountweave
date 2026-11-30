@@ -157,94 +157,89 @@ func TestWebsiteReopensBoundFolderAndReadsPageTwoOriginal(t *testing.T) {
 	}
 }
 
-func TestWebsiteRecycleListing(t *testing.T) {
+func recycleWebsite(page func(context.Context, int, []item) []item) *Website {
 	account := strings.Repeat("a", 64)
 	count := trashPageSize + 1
 	folders := make([]item, trashPageSize)
 	for i := range folders {
 		folders[i] = item{ID: fmt.Sprint(i + 100), Name: "sample", Folder: true}
 	}
-	pages, repeated := 0, false
-	session := NewBrowserSession(func(_ context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
+	session := NewBrowserSession(func(ctx context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
 		var request websiteRequest
 		if err := json.Unmarshal(args, &request); err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
-		pages++
-		if request.Operation != "recycle-list" || request.Account != account || request.ID != rootID || request.Page != pages {
-			t.Fatalf("incorrect recycle page request: %+v", request)
+		if request.Operation != "recycle-list" || request.Account != account || request.ID != rootID {
+			return nil, fmt.Errorf("incorrect recycle page request: %+v", request)
 		}
-		reply := websiteResponse{Account: account, Folder: rootID, Page: pages, Count: &count, Items: folders}
-		if pages == 2 {
-			reply.Items = []item{{ID: "9007199254740993", Name: "sample"}}
-			if repeated {
-				reply.Items = folders[:1]
-			}
-		}
-		return json.Marshal(reply)
+		items := page(ctx, request.Page, folders)
+		return json.Marshal(websiteResponse{Account: account, Folder: rootID, Page: request.Page, Count: &count, Items: items})
 	})
-	d := &Website{session: session, account: account, root: item{ID: "100", Folder: true}}
+	return &Website{session: session, account: account, root: item{ID: rootID, Folder: true}}
+}
+
+func TestWebsiteRecycleListing(t *testing.T) {
+	pages, repeated := 0, false
+	d := recycleWebsite(func(_ context.Context, page int, folders []item) []item {
+		pages++
+		if page != pages {
+			t.Fatalf("requested page %d, want %d", page, pages)
+		}
+		if page == 1 {
+			return folders
+		}
+		if repeated {
+			return folders[:1]
+		}
+		return []item{{ID: "9007199254740993", Name: "sample"}}
+	})
+	d.root.ID = "100"
 	root := core.NativePath("/")
 	if _, err := d.EnumerateTrash(t.Context(), root); core.CodeOf(err) != core.UnsupportedOperation || pages != 0 {
 		t.Fatalf("a folder mount reached account-wide recycle listing: %v", err)
 	}
 	d.root.ID = rootID
-	list, err := d.EnumerateTrash(t.Context(), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer list.Close()
-	first, err := list.Next(t.Context(), 1)
-	if err != nil || len(first) != trashPageSize || first[0].Kind != core.Directory {
-		t.Fatalf("first recycle page: %d items, %v", len(first), err)
-	}
-	last, err := list.Next(t.Context(), 1)
-	if err != io.EOF || len(last) != 1 || last[0].Name != first[0].Name ||
-		last[0].Kind != core.File || last[0].Recycle != nil || last[0].Size != nil {
-		t.Fatalf("final recycle page: %+v, %v", last, err)
-	}
-	if _, err := list.Next(t.Context(), 1); err != io.EOF || pages != 2 {
-		t.Fatalf("listing continued after its terminal page: %v", err)
-	}
-	pages, repeated = 0, true
-	list, err = d.EnumerateTrash(t.Context(), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer list.Close()
-	if _, err := list.Next(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := list.Next(t.Context(), 1); core.CodeOf(err) != core.InvalidUpstreamResponse {
-		t.Fatalf("repeated native identity across pages was accepted: %v", err)
+	for _, repeated = range []bool{false, true} {
+		pages = 0
+		list, err := d.EnumerateTrash(t.Context(), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer list.Close()
+		first, err := list.Next(t.Context(), 1)
+		if err != nil || len(first) != trashPageSize || first[0].Kind != core.Directory {
+			t.Fatalf("first recycle page: %d items, %v", len(first), err)
+		}
+		last, err := list.Next(t.Context(), 1)
+		if repeated {
+			if core.CodeOf(err) != core.InvalidUpstreamResponse {
+				t.Fatalf("repeated native identity across pages was accepted: %v", err)
+			}
+			continue
+		}
+		if err != io.EOF || len(last) != 1 || last[0].Name != first[0].Name ||
+			last[0].Kind != core.File || last[0].Recycle != nil || last[0].Size != nil {
+			t.Fatalf("final recycle page: %+v, %v", last, err)
+		}
+		if _, err := list.Next(t.Context(), 1); err != io.EOF || pages != 2 {
+			t.Fatalf("listing continued after its terminal page: %v", err)
+		}
 	}
 }
 
 func TestWebsiteRecycleContinuationCancellation(t *testing.T) {
 	ctx, timeout := context.WithTimeout(t.Context(), 3*time.Second)
 	defer timeout()
-	account := strings.Repeat("a", 64)
-	count := trashPageSize + 1
-	folders := make([]item, trashPageSize)
-	for i := range folders {
-		folders[i] = item{ID: fmt.Sprint(i + 100), Name: "folder", Folder: true}
-	}
 	entered := make(chan int, 1)
-	session := NewBrowserSession(func(call context.Context, _ string, args json.RawMessage) (json.RawMessage, error) {
-		var request websiteRequest
-		if err := json.Unmarshal(args, &request); err != nil {
-			return nil, err
+	d := recycleWebsite(func(call context.Context, page int, folders []item) []item {
+		if page == 1 {
+			return folders
 		}
-		reply := websiteResponse{Account: account, Folder: rootID, Page: request.Page, Count: &count, Items: folders}
-		if request.Page != 1 {
-			entered <- request.Page
-			<-call.Done()
-			// A browser call can finish with a receipt as cancellation arrives.
-			reply.Items = []item{{ID: "999", Name: "late"}}
-		}
-		return json.Marshal(reply)
+		entered <- page
+		<-call.Done()
+		// A browser call can finish with a receipt as cancellation arrives.
+		return []item{{ID: "999", Name: "late"}}
 	})
-	d := &Website{session: session, account: account, root: item{ID: rootID, Folder: true}}
 	openCtx, cancelOpen := context.WithCancel(ctx)
 	list, err := d.EnumerateTrash(openCtx, core.NativePath("/"))
 	cancelOpen()

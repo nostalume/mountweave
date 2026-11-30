@@ -92,13 +92,9 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 	return d, err
 }
 
-func httpsURL(u *url.URL) bool {
-	return u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Opaque == "" && u.Fragment == ""
-}
-
 func configuredOrigin(raw string) (*url.URL, bool) {
 	u, err := url.Parse(raw)
-	return u, err == nil && httpsURL(u) && (u.EscapedPath() == "" || u.EscapedPath() == "/") &&
+	return u, err == nil && httpcontent.IsHTTPS(u) && (u.EscapedPath() == "" || u.EscapedPath() == "/") &&
 		!u.ForceQuery && u.RawQuery == "" && !strings.Contains(raw, "#")
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 
 	core "github.com/nostalume/mountweave"
@@ -42,6 +43,35 @@ func Unique[T any, ID comparable](ctx context.Context, name string, next func(co
 	}
 }
 
+// Resolve walks a validated tree path using the driver's exact child lookup.
+func Resolve[T any](ctx context.Context, path string, root T, child func(context.Context, T, string) (T, error)) (T, error) {
+	if path == "/" {
+		return root, nil
+	}
+	for name := range strings.SplitSeq(strings.TrimPrefix(path, "/"), "/") {
+		next, err := child(ctx, root, name)
+		if err != nil {
+			var zero T
+			return zero, err
+		}
+		root = next
+	}
+	return root, nil
+}
+
+// Find returns an exact child only after Unique completes the native listing.
+func Find[T any, ID comparable](ctx context.Context, name string, next func(context.Context) ([]T, error), identify func(T) (ID, string)) (T, error) {
+	child, exists, err := Unique(ctx, name, next, identify)
+	var zero T
+	if err != nil {
+		return zero, err
+	}
+	if !exists {
+		return zero, core.Fail(core.NotFound, nil)
+	}
+	return child, nil
+}
+
 // ReadPage scopes one native page request to the caller and iterator lifetime.
 // The iterator serializes calls and owns its native continuation and cleanup.
 func ReadPage[T any](ctx, life context.Context, n int, next func(context.Context) ([]T, error)) ([]T, error) {
@@ -69,12 +99,13 @@ func ReadPage[T any](ctx, life context.Context, n int, next func(context.Context
 // and releases its history. A repeated token leaves progress unchanged.
 type PageTokens struct {
 	Current string
+	Done    bool
 	seen    map[string]struct{}
 }
 
 func (p *PageTokens) Advance(next string) bool {
 	if next == "" {
-		*p = PageTokens{}
+		*p = PageTokens{Done: true}
 		return true
 	}
 	if _, seen := p.seen[next]; seen || next == p.Current {
@@ -86,8 +117,20 @@ func (p *PageTokens) Advance(next string) bool {
 		}
 		p.seen[p.Current] = struct{}{}
 	}
-	p.Current = next
+	p.Current, p.Done = next, false
 	return true
+}
+
+// TokenPage publishes a native marker page after checking that it advances.
+// A terminal page keeps its entries and releases the token history.
+func TokenPage[T any](p *PageTokens, next string, items []T, repeated string) ([]T, error) {
+	if !p.Advance(next) {
+		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New(repeated))
+	}
+	if p.Done {
+		return items, io.EOF
+	}
+	return items, nil
 }
 
 // Items transfers an already-read list to an iterator. Next returns slices of

@@ -74,6 +74,13 @@ func (c *Core) authorizeBinding(ctx context.Context, p Principal, action Action,
 	return ctx.Err()
 }
 
+func (c *Core) authorizeResolved(ctx context.Context, p Principal, action Action, target Address, at *location) error {
+	if err := c.authorizeChecked(ctx, p, action, target); err != nil {
+		return err
+	}
+	return c.authorizeBinding(ctx, p, action, at)
+}
+
 func (c *Core) admit(ctx context.Context, p Principal, action Action, target Address, lifetime ...context.Context) (*use, []string, error) {
 	if c == nil {
 		return nil, nil, Fail(InvalidRequest, nil)
@@ -174,10 +181,7 @@ func changeUse(u *use, err error) (*use, error) {
 // Preflight renews authority without borrowing resources. Execution still owns
 // its admission, using exactly this captured location.
 func (c *Core) preflightAt(ctx context.Context, p Principal, action Action, at *location) error {
-	if err := c.authorizeChecked(ctx, p, action, at.address()); err != nil {
-		return err
-	}
-	if err := c.authorizeBinding(ctx, p, action, at); err != nil {
+	if err := c.authorizeResolved(ctx, p, action, at.address(), at); err != nil {
 		return err
 	}
 	c.mu.Lock()

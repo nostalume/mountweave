@@ -514,34 +514,33 @@ func (s *session) invalidate() {
 
 func (s *session) cleanupError() error { s.mu.Lock(); defer s.mu.Unlock(); return s.closeErr }
 
+func waitForCursors(ctx context.Context, cursors []*session, err error) error {
+	for _, s := range cursors {
+		select {
+		case <-s.cleaned:
+			err = errors.Join(err, s.cleanupError())
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
+	}
+	return err
+}
+
 func clonePage(p Page) Page {
-	q := Page{Items: make([]Entry, len(p.Items))}
+	q := Page{
+		Items:           make([]Entry, len(p.Items)),
+		NextCursor:      copyPointer(p.NextCursor),
+		CursorExpiresAt: copyPointer(p.CursorExpiresAt),
+	}
 	copy(q.Items, p.Items)
 	for i := range q.Items {
-		if q.Items[i].Size != nil {
-			n := *q.Items[i].Size
-			q.Items[i].Size = &n
+		entry := &q.Items[i]
+		entry.Size = copyPointer(entry.Size)
+		entry.ModifiedAt = copyPointer(entry.ModifiedAt)
+		if recycle := copyPointer(entry.Recycle); recycle != nil {
+			recycle.DeletedAt = copyPointer(recycle.DeletedAt)
+			entry.Recycle = recycle
 		}
-		if q.Items[i].ModifiedAt != nil {
-			t := *q.Items[i].ModifiedAt
-			q.Items[i].ModifiedAt = &t
-		}
-		if q.Items[i].Recycle != nil {
-			recycle := *q.Items[i].Recycle
-			if recycle.DeletedAt != nil {
-				at := *recycle.DeletedAt
-				recycle.DeletedAt = &at
-			}
-			q.Items[i].Recycle = &recycle
-		}
-	}
-	if p.NextCursor != nil {
-		v := *p.NextCursor
-		q.NextCursor = &v
-	}
-	if p.CursorExpiresAt != nil {
-		v := *p.CursorExpiresAt
-		q.CursorExpiresAt = &v
 	}
 	return q
 }

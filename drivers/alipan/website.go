@@ -219,12 +219,9 @@ func (a WebsiteAccount) open(ctx context.Context, rootID, rootPath string, clien
 	}
 	switch {
 	case rootPath != "":
-		root, err := d.resolve(ctx, rootPath)
+		root, err := d.resolveFolder(ctx, rootPath)
 		if err != nil {
 			return nil, "", err
-		}
-		if root.Type != "folder" {
-			return nil, "", core.Fail(core.NotDirectory, nil)
 		}
 		rootID = root.ID
 	case rootID != "root":

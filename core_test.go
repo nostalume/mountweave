@@ -45,12 +45,17 @@ func closeCore(t *testing.T, c *core.Core) {
 		t.Error(err)
 	}
 }
-func mountLocal(t *testing.T, c *core.Core, root string) *core.Mount {
+func newLocal(t *testing.T, root string, opts ...local.Options) *local.Driver {
 	t.Helper()
-	d, err := local.New(root)
+	d, err := local.New(root, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return d
+}
+func mountLocal(t *testing.T, c *core.Core, root string) *core.Mount {
+	t.Helper()
+	d := newLocal(t, root)
 	m, err := c.Install("/files", d)
 	if err != nil {
 		_ = d.Close()

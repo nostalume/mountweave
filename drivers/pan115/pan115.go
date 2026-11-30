@@ -392,12 +392,9 @@ func (d *Driver) call(ctx context.Context, method, route string, query url.Value
 }
 
 func (d *Driver) Stat(ctx context.Context, p core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
-	if len(selections) > 1 {
-		return core.Metadata{}, core.Fail(core.InvalidRequest, nil)
-	}
-	var selection core.ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
+	selection, selectionErr := core.ParseReadSelection(selections)
+	if selectionErr != nil {
+		return core.Metadata{}, selectionErr
 	}
 	if selection.Version != "" {
 		return core.Metadata{}, core.Fail(core.UnsupportedOperation, nil)

@@ -230,7 +230,7 @@ func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOpti
 	}
 	response, err := httpcontent.FollowDownload(f.URL, func(raw string, _ bool) (*http.Response, error) {
 		target, err := url.Parse(raw)
-		if err != nil || !httpsURL(target) {
+		if err != nil || !httpcontent.IsHTTPS(target) {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Misskey content URL"))
 		}
 		if _, allowed := d.origins[origin(target)]; !allowed {

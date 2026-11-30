@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/drivers/internal/httpcontent"
 )
 
 // Options selects a remote collection. Client is borrowed, including its
@@ -191,7 +192,7 @@ func (d *Driver) request(ctx context.Context, method string, target *url.URL, bo
 		if errors.As(err, &failure) {
 			err = failure.Err // Do not expose an authenticated continuation URL.
 		}
-		err = unexpectedEOF(err)
+		err = httpcontent.FailedEOF(err)
 		if response != nil {
 			err = errors.Join(err, d.closeBody(response.Body))
 		}
@@ -201,7 +202,19 @@ func (d *Driver) request(ctx context.Context, method string, target *url.URL, bo
 	return response, nil
 }
 
-func statusError(method string, status int) error {
+func responseError(response *http.Response) error {
+	failure := statusError(response.Request.Method, response.StatusCode)
+	if response.StatusCode == http.StatusUnauthorized && response.Header.Get("WWW-Authenticate") != "" {
+		if _, _, sent := response.Request.BasicAuth(); sent {
+			// Keep the upstream refusal code for protocol clients. The cause
+			// tells local hosts that the request's credential was rejected.
+			failure.Cause = core.Fail(core.Unauthenticated, failure.Cause)
+		}
+	}
+	return failure
+}
+
+func statusError(method string, status int) *core.Error {
 	code := core.UpstreamFailure
 	switch status {
 	case 401, 403:
@@ -213,35 +226,14 @@ func statusError(method string, status int) error {
 	case 429:
 		code = core.UpstreamThrottled
 	}
-	return core.Fail(code, fmt.Errorf("WebDAV %s returned HTTP %d", method, status))
+	return &core.Error{Code: code, Cause: fmt.Errorf("WebDAV %s returned HTTP %d", method, status)}
 }
-
-// An HTTP failure must not be mistaken for the end of an iterator.
-func unexpectedEOF(err error) error {
-	if errors.Is(err, io.EOF) {
-		return incompleteResponse{err}
-	}
-	return err
-}
-
-type incompleteResponse struct{ error }
-
-func (e incompleteResponse) Error() string {
-	return e.error.Error() + ": " + io.ErrUnexpectedEOF.Error()
-}
-
-// Do not unwrap the EOF sentinel, but keep independent causes discoverable.
-func (e incompleteResponse) Is(target error) bool {
-	return target == io.ErrUnexpectedEOF || target != io.EOF && errors.Is(e.error, target)
-}
-
-func (e incompleteResponse) As(target any) bool { return errors.As(e.error, target) }
 
 func (d *Driver) closeBody(body io.Closer) error {
 	if body == nil {
 		return nil
 	}
-	err := unexpectedEOF(body.Close())
+	err := httpcontent.FailedEOF(body.Close())
 	if err != nil {
 		d.mu.Lock()
 		d.failed = append(d.failed, body)

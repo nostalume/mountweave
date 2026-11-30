@@ -74,7 +74,18 @@ func PageEntries(n int) (int, error) {
 	return n, nil
 }
 
-func NameBytes(e core.Entry) int {
+func CheckPageNames(items []core.Entry, remaining int) error {
+	for _, entry := range items {
+		size := nameBytes(entry)
+		if size > remaining {
+			return core.Fail(core.ResponseBudgetExceeded, nil)
+		}
+		remaining -= size
+	}
+	return nil
+}
+
+func nameBytes(e core.Entry) int {
 	return len(e.Name) + len(e.Address.Value()) + len(e.Address.Space()) +
 		len(e.Evidence.Validator.Domain) + len(e.Evidence.Validator.Tag) + len(e.Evidence.Version)
 }

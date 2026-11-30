@@ -12,6 +12,7 @@ batch when a module needs a version that has yet to ship.
 
 Run from the repository root with committed `go.mod` files, Git, and Go 1.27
 or newer for the full batch. Set `GOWORK=off` if you use a local Go workspace.
+Use `export GOWORK=off` in a POSIX shell or `$env:GOWORK = 'off'` in PowerShell.
 The redirection below saves UTF-8 in Bash and PowerShell 7. Keep the plan
 outside the checkout or under the ignored `work/` directory.
 
@@ -25,10 +26,9 @@ The planner selects changed modules and starts untagged modules at `v0.1.0`.
 Use `-all` to include every module or `-bump minor` for a minor bump. You can
 also pass explicit targets such as `plan drivers/dropbox@v0.1.1`.
 
-Review the `go.mod` changes. When releasing Core, update the README installation
-command and API link to the planned root tag. Check the README's Go requirement
-and example against the candidate. Commit these changes together, then verify
-that commit with the same plan.
+Review the changed module requirements and checksums. Check the Go requirement
+and example in the [host guide](go-host.md) against the candidate. Commit
+the final files together, then verify that commit with the same plan.
 
 ```sh
 go run ./internal/release verify ../release-plan.json > ../release-receipt.json
@@ -39,6 +39,14 @@ Each project resolves its planned version from an isolated Git repository,
 checks the selected internal dependencies, and builds the module's packages.
 These projects share download and build caches within the batch. The JSON
 receipt records the verified commit and each module's checksums.
+
+Treat the receipt as evidence for that exact commit. Edits to files included
+in a Go module archive, including Markdown, change its archive checksum.
+After edits, regenerate affected unpublished archives and update candidate
+checksums in dependency order. Run the verifier again and use its final
+version and checksum pairs in the dependent CLI. Use a fresh cache for the
+independent consumer build. A version published before the edit requires a
+new tag.
 
 The checkout's relative replacements support development. Go ignores them
 when a module is used as a dependency. CI runs tests and vet on Windows and

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -207,15 +206,11 @@ func (s *listing) next(ctx context.Context, n int) ([]item, error) {
 }
 
 func (d *reader) resolve(ctx context.Context, p string) (item, error) {
-	current := d.root
-	if p == "/" {
-		return current, nil
-	}
-	for _, name := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
-		if current.meta.Kind != core.Directory {
+	return childscan.Resolve(ctx, p, d.root, func(ctx context.Context, parent item, name string) (item, error) {
+		if parent.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		stream := listing{d: d, parent: string(current.ID)}
+		stream := listing{d: d, parent: string(parent.ID)}
 		remaining := d.resolvePages
 		next := func(call context.Context) ([]item, error) {
 			if d.resolvePages > 0 {
@@ -226,16 +221,8 @@ func (d *reader) resolve(ctx context.Context, p string) (item, error) {
 			}
 			return stream.next(call, 100)
 		}
-		found, exists, err := childscan.Unique(ctx, name, next, func(f item) (string, string) { return string(f.ID), f.Name })
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = found
-	}
-	return current, nil
+		return childscan.Find(ctx, name, next, func(f item) (string, string) { return string(f.ID), f.Name })
+	})
 }
 
 func (d *reader) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterator, error) {

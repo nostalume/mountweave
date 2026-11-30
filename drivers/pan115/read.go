@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -142,19 +141,15 @@ func preparePage(p page, parent string, offset int64) (page, error) {
 	return p, nil
 }
 func (d *Driver) resolve(ctx context.Context, p string) (item, error) {
-	current := d.root
-	if p == "/" {
-		return current, nil
-	}
-	for name := range strings.SplitSeq(strings.TrimPrefix(p, "/"), "/") {
+	return childscan.Resolve(ctx, p, d.root, func(ctx context.Context, parent item, name string) (item, error) {
 		remaining := d.resolvePages
-		if current.Encrypted != nil && *current.Encrypted != 0 {
+		if parent.Encrypted != nil && *parent.Encrypted != 0 {
 			return item{}, core.Fail(core.UnsupportedOperation, errors.New("encrypted directory contents are not available"))
 		}
-		if current.Category != "0" {
+		if parent.Category != "0" {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		parent := string(current.ID)
+		parentID := string(parent.ID)
 		offset := int64(0)
 		next := func(call context.Context) ([]item, error) {
 			if d.resolvePages > 0 {
@@ -163,11 +158,11 @@ func (d *Driver) resolve(ctx context.Context, p string) (item, error) {
 				}
 				remaining--
 			}
-			page, err := d.readPage(call, parent, offset, 1150)
+			page, err := d.readPage(call, parentID, offset, 1150)
 			if err != nil {
 				return nil, err
 			}
-			if len(page.Data) == 0 && !page.readable && (current.Encrypted == nil || *current.Encrypted != 0) {
+			if len(page.Data) == 0 && !page.readable && (parent.Encrypted == nil || *parent.Encrypted != 0) {
 				return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("empty directory omitted encryption state"))
 			}
 			offset += int64(len(page.Data))
@@ -176,16 +171,8 @@ func (d *Driver) resolve(ctx context.Context, p string) (item, error) {
 			}
 			return page.Data, nil
 		}
-		found, exists, err := childscan.Unique(ctx, name, next, func(f item) (string, string) { return string(f.ID), f.Name })
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = found
-	}
-	return current, nil
+		return childscan.Find(ctx, name, next, func(f item) (string, string) { return string(f.ID), f.Name })
+	})
 }
 func (d *Driver) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterator, error) {
 	if q.Delimiter() != "" || q.StartAfter() != "" {

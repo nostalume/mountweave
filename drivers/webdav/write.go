@@ -54,7 +54,7 @@ func (d *Driver) Create(ctx context.Context, p core.NativeAddress, input io.Read
 		}
 		return core.Change{Effect: core.Applied}, err
 	}
-	failure := statusError(http.MethodPut, response.StatusCode)
+	failure := responseError(response)
 	if response.StatusCode == http.StatusPreconditionFailed {
 		return unchanged, errors.Join(core.Fail(core.AlreadyExists, failure), err)
 	}
@@ -85,7 +85,7 @@ func (d *Driver) Mkdir(ctx context.Context, p core.NativeAddress) (core.Change, 
 	if response.StatusCode == http.StatusCreated {
 		return core.Change{Effect: core.Applied}, err
 	}
-	failure := statusError("MKCOL", response.StatusCode)
+	failure := responseError(response)
 	if response.StatusCode == http.StatusMethodNotAllowed {
 		failure = core.Fail(core.AlreadyExists, failure)
 	}
@@ -124,7 +124,7 @@ func (d *Driver) RemoveSubtree(ctx context.Context, p core.NativeAddress, _ core
 		// A 207 omits default successes, so it does not prove which changes occurred.
 		result.Effect = core.Unknown
 	}
-	return result, errors.Join(statusError(http.MethodDelete, status), err)
+	return result, errors.Join(responseError(response), err)
 }
 
 var (

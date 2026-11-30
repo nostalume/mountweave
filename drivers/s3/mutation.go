@@ -43,7 +43,7 @@ func (d *Driver) Mkdir(ctx context.Context, p core.NativeAddress) (core.Change, 
 	if err := d.target(ctx, p); err != nil {
 		return u, err
 	}
-	if _, err := d.statKey(ctx, d.key(p), name(p)); err == nil {
+	if _, err := d.statKey(ctx, d.key(p), name(p), ""); err == nil {
 		return u, core.Fail(core.AlreadyExists, nil)
 	} else if core.CodeOf(err) != core.NotFound {
 		return u, err
@@ -82,9 +82,9 @@ func (d *Driver) Remove(ctx context.Context, p core.NativeAddress, policies ...c
 	var meta core.Metadata
 	var err error
 	if p.Namespace() == core.KeyNamespace {
-		meta, err = d.head(ctx, d.key(p), name(p))
+		meta, err = d.head(ctx, d.key(p), name(p), "")
 	} else {
-		meta, err = d.statKey(ctx, d.key(p), name(p))
+		meta, err = d.statKey(ctx, d.key(p), name(p), "")
 	}
 	if err != nil {
 		if p.Namespace() == core.KeyNamespace && core.CodeOf(err) == core.NotFound {

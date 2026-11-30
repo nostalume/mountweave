@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	core "github.com/nostalume/mountweave"
@@ -138,34 +137,19 @@ func (d *Driver) resolve(ctx context.Context, a core.NativeAddress) (item, error
 	if err := core.ValidatePath(a.Value()); err != nil {
 		return item{}, err
 	}
-	current := item{ID: d.root, Type: 2}
-	if a.Value() == "/" {
-		return current, nil
-	}
-	for _, name := range strings.Split(a.Value()[1:], "/") {
-		if current.Type != 2 {
+	return childscan.Resolve(ctx, a.Value(), item{ID: d.root, Type: 2}, func(ctx context.Context, parent item, name string) (item, error) {
+		if parent.Type != 2 {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		scan := iterator{d: d, parent: current.ID}
-		found, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) (string, string) { return f.ID, f.Name })
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = found
-	}
-	return current, nil
+		scan := iterator{d: d, parent: parent.ID}
+		return childscan.Find(ctx, name, scan.next, func(f item) (string, string) { return f.ID, f.Name })
+	})
 }
 
 func (d *Driver) Stat(ctx context.Context, a core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
-	if len(selections) > 1 {
-		return core.Metadata{}, core.Fail(core.InvalidRequest, nil)
-	}
-	var selection core.ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
+	selection, selectionErr := core.ParseReadSelection(selections)
+	if selectionErr != nil {
+		return core.Metadata{}, selectionErr
 	}
 	if selection.Version != "" {
 		return core.Metadata{}, core.Fail(core.UnsupportedOperation, nil)
@@ -220,7 +204,7 @@ func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOpti
 	}
 	response, err := httpcontent.FollowDownload(address, func(raw string, _ bool) (*http.Response, error) {
 		u, err := url.Parse(raw)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
+		if err != nil || !httpcontent.IsHTTPS(u) {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Guangya Pan signed URL"))
 		}
 		return d.get(ctx, &d.content, raw, o.Range)

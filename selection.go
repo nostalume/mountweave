@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -102,12 +102,13 @@ func (c *Core) Capture(ctx context.Context, accesses ...AddressAccess) (*Selecti
 				continue
 			}
 			add(&location{binding: b, path: b.base}, access.Write)
-			for child := prefix; child != p; child = path.Dir(child) {
+			for child := prefix; child != p; {
 				parent := path.Dir(child)
 				if virtual[parent] == nil {
 					virtual[parent] = make(map[string]bool)
 				}
 				virtual[parent][path.Base(child)] = true
+				child = parent
 			}
 		}
 	}
@@ -116,7 +117,7 @@ func (c *Core) Capture(ctx context.Context, accesses ...AddressAccess) (*Selecti
 		for name := range names {
 			children = append(children, name)
 		}
-		sort.Strings(children)
+		slices.Sort(children)
 		s.children[parent] = children
 	}
 	for m, r := range s.ranges {
@@ -202,11 +203,17 @@ func (c *Core) resolveRequestLocked(ctx context.Context, targetAddress Address) 
 	if !ok {
 		return c.resolveLocked(target)
 	}
+	var selected *binding
 	inside := false
 	for p := target; ; p = path.Dir(p) {
-		if _, exists := s.roots[Path(p)]; exists {
-			inside = true
-			break
+		if !inside {
+			_, inside = s.roots[Path(p)]
+		}
+		if selected == nil {
+			selected = s.bindings[p]
+		}
+		if inside && selected != nil {
+			return &location{binding: selected, path: joinPath(selected.base, relative(target, selected.prefix))}, nil, nil
 		}
 		if p == "/" {
 			break
@@ -214,14 +221,6 @@ func (c *Core) resolveRequestLocked(ctx context.Context, targetAddress Address) 
 	}
 	if !inside {
 		return nil, nil, Fail(InvalidRequest, errors.New("path is outside the selected ranges"))
-	}
-	for p := target; ; p = path.Dir(p) {
-		if b := s.bindings[p]; b != nil {
-			return &location{binding: b, path: joinPath(b.base, relative(target, p))}, nil, nil
-		}
-		if p == "/" {
-			break
-		}
 	}
 	if names, exists := s.children[target]; exists {
 		return nil, names, nil
@@ -259,8 +258,14 @@ func keyContains(a, b keyRange) bool {
 }
 
 func normalizeKeys(r []keyRange) []keyRange {
-	sort.Slice(r, func(i, j int) bool {
-		return r[i].value < r[j].value || r[i].value == r[j].value && r[i].prefix && !r[j].prefix
+	slices.SortFunc(r, func(a, b keyRange) int {
+		if order := strings.Compare(a.value, b.value); order != 0 || a.prefix == b.prefix {
+			return order
+		}
+		if a.prefix {
+			return -1
+		}
+		return 1
 	})
 	n := 0
 	for _, p := range r {
@@ -319,17 +324,20 @@ func sameName(a, b *location) bool {
 	return x.HasExact && y.HasExact && x.Exact == y.Exact
 }
 
-// Slash-terminated keys keep a directory and its descendants contiguous even
-// beside names such as "a-". These ranges are scheduling metadata only.
-func rangeKey(p string) string {
-	if p == "/" {
-		return p
+// Compare as if non-root paths end in a slash. This keeps a directory and
+// its descendants contiguous even beside names such as "a-".
+func compareRangePaths(a, b string) int {
+	if a != "/" && len(a) < len(b) && b[len(a)] < '/' && strings.HasPrefix(b, a) {
+		return 1
 	}
-	return p + "/"
+	if b != "/" && len(b) < len(a) && a[len(b)] < '/' && strings.HasPrefix(a, b) {
+		return -1
+	}
+	return strings.Compare(a, b)
 }
 
 func normalizeRanges(r []string) []string {
-	sort.Slice(r, func(i, j int) bool { return rangeKey(r[i]) < rangeKey(r[j]) })
+	slices.SortFunc(r, compareRangePaths)
 	n := 0
 	for _, p := range r {
 		if n == 0 || !Within(p, r[n-1]) {
@@ -345,7 +353,7 @@ func rangesOverlap(a, b []string) bool {
 		if Within(a[0], b[0]) || Within(b[0], a[0]) {
 			return true
 		}
-		if rangeKey(a[0]) < rangeKey(b[0]) {
+		if compareRangePaths(a[0], b[0]) < 0 {
 			a = a[1:]
 		} else {
 			b = b[1:]

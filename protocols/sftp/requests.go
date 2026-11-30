@@ -301,15 +301,10 @@ func (x *session) page(h *handle) (err error, fatal bool) {
 			return cleanup, true
 		}
 	}
-	remaining := x.options.Limits.PageNameBytes
-	for _, e := range p.Items {
-		n := fileview.NameBytes(e)
-		if n > remaining {
-			cleanup := x.closeHandle(h)
-			h.cursor = ""
-			return errors.Join(core.Fail(core.ResponseBudgetExceeded, nil), cleanup), cleanup != nil
-		}
-		remaining -= n
+	if err := fileview.CheckPageNames(p.Items, x.options.Limits.PageNameBytes); err != nil {
+		cleanup := x.closeHandle(h)
+		h.cursor = ""
+		return errors.Join(err, cleanup), cleanup != nil
 	}
 	h.page = p.Items
 	return nil, false

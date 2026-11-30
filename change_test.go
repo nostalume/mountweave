@@ -35,10 +35,7 @@ func TestLocalChangesAndInputBoundaries(t *testing.T) {
 	root := t.TempDir()
 	c := newCore(t, core.Options{})
 	defer closeCore(t, c)
-	storage, err := local.New(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	storage := newLocal(t, root)
 	// Single removal needs its mutation capability, not a directory read scope.
 	if _, err := c.Install("/files", struct {
 		core.Driver
@@ -300,11 +297,8 @@ func TestMutationKeepsOtherMountsAndOpenedBodiesIndependent(t *testing.T) {
 		write(t, other, name, nil)
 	}
 	mountLocal(t, c, root)
-	d, err := local.New(other)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = c.Install("/other", d); err != nil {
+	d := newLocal(t, other)
+	if _, err := c.Install("/other", d); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
@@ -383,10 +377,7 @@ func TestMutationWaitsForBorrowedReadAcknowledgment(t *testing.T) {
 					close(input.release)
 				}
 			}()
-			storage, err := local.New(root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 32})
-			if err != nil {
-				t.Fatal(err)
-			}
+			storage := newLocal(t, root, local.Options{StagingDirectory: t.TempDir(), MaxStagingBytes: 32})
 			m := installCopyMount(t, c, "/files", storage)
 			if replace {
 				write(t, root, "new", []byte("old"))
@@ -468,10 +459,7 @@ func TestCompletePublication(t *testing.T) {
 	ctx := context.Background()
 	root, staging := t.TempDir(), t.TempDir()
 	opts := local.Options{StagingDirectory: staging, MaxStagingBytes: 8, MaxConcurrentCommits: 1}
-	d, err := local.New(root, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root, opts)
 	c := newCore(t, core.Options{Authorize: func(_ context.Context, p core.Principal, a core.Action, _ core.Address) error {
 		if p == "creator" && a == core.WriteAction {
 			return errors.New("replacement denied")
@@ -550,10 +538,7 @@ func TestCompletePublication(t *testing.T) {
 	if change.Effect != core.Unchanged || core.CodeOf(err) != core.NotFile || input.reads.Load() != 0 {
 		t.Fatal(change, err)
 	}
-	plain, err := local.New(t.TempDir(), local.Options{MaxConcurrentCommits: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	plain := newLocal(t, t.TempDir(), local.Options{MaxConcurrentCommits: 1})
 	installCopyMount(t, c, "/plain", plain)
 	change, err = c.Write(ctx, "alice", core.Path("/plain/new"), input, ptr(3), replace)
 	if change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || input.reads.Load() != 0 {
@@ -591,10 +576,7 @@ func TestPublicationCompetitionAndBudget(t *testing.T) {
 		t.Skip("native publication is unavailable on this platform")
 	}
 	root, staging := t.TempDir(), t.TempDir()
-	d, err := local.New(root, local.Options{StagingDirectory: staging, MaxStagingBytes: 8})
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root, local.Options{StagingDirectory: staging, MaxStagingBytes: 8})
 	c := newCore(t, core.Options{})
 	defer closeCore(t, c)
 	installCopyMount(t, c, "/files", d)
@@ -690,10 +672,7 @@ func TestExclusivePublicationCompetition(t *testing.T) {
 		t.Skip("native publication unavailable")
 	}
 	root, staging := t.TempDir(), t.TempDir()
-	d, err := local.New(root, local.Options{StagingDirectory: staging, MaxStagingBytes: 8})
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newLocal(t, root, local.Options{StagingDirectory: staging, MaxStagingBytes: 8})
 	c := newCore(t, core.Options{})
 	defer closeCore(t, c)
 	m := installCopyMount(t, c, "/files", d)

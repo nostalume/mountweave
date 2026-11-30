@@ -21,14 +21,12 @@ type mediaItem struct {
 }
 
 type listing struct {
-	d     *Driver
-	token string
-	seen  map[string]struct{}
-	done  bool
+	d      *Driver
+	tokens childscan.PageTokens
 }
 
 func (s *listing) next(ctx context.Context) ([]mediaItem, error) {
-	if s.done {
+	if s.tokens.Done {
 		return nil, io.EOF
 	}
 	const pageSize = 100
@@ -36,7 +34,7 @@ func (s *listing) next(ctx context.Context) ([]mediaItem, error) {
 		AlbumID   string `json:"albumId"`
 		PageToken string `json:"pageToken,omitempty"`
 		PageSize  int    `json:"pageSize"`
-	}{AlbumID: s.d.album, PageToken: s.token, PageSize: pageSize})
+	}{AlbumID: s.d.album, PageToken: s.tokens.Current, PageSize: pageSize})
 	if err != nil {
 		return nil, core.Fail(core.InvalidRequest, err)
 	}
@@ -58,19 +56,7 @@ func (s *listing) next(ctx context.Context) ([]mediaItem, error) {
 			return nil, core.Fail(core.UnrepresentableName, nil)
 		}
 	}
-	if page.NextPageToken == "" {
-		s.done, s.token, s.seen = true, "", nil
-		return page.MediaItems, io.EOF
-	}
-	if _, duplicate := s.seen[page.NextPageToken]; duplicate {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("Google Photos repeated the media page token"))
-	}
-	if s.seen == nil {
-		s.seen = make(map[string]struct{})
-	}
-	s.seen[page.NextPageToken] = struct{}{}
-	s.token = page.NextPageToken
-	return page.MediaItems, nil
+	return childscan.TokenPage(&s.tokens, page.NextPageToken, page.MediaItems, "Google Photos repeated the media page token")
 }
 
 func (d *Driver) check(ctx context.Context, a core.NativeAddress) error {
@@ -164,7 +150,7 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 func (i *iterator) Close() error {
 	i.cancel()
 	i.mu.Lock()
-	i.scan.token, i.scan.seen = "", nil
+	i.scan.tokens = childscan.PageTokens{}
 	i.mu.Unlock()
 	return nil
 }
@@ -214,8 +200,7 @@ func (f mediaItem) downloadURL() (string, error) {
 		return "", core.Fail(core.UnsupportedOperation, errors.New("Google Photos item has no supported download representation"))
 	}
 	u, err := url.Parse(f.BaseURL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
-		u.Opaque != "" || u.Fragment != "" || u.Path == "" || u.Path == "/" {
+	if err != nil || !httpcontent.IsHTTPS(u) || u.Path == "" || u.Path == "/" {
 		return "", core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Google Photos media base URL"))
 	}
 	u.Path += suffix

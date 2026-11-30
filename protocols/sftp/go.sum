@@ -2,6 +2,10 @@ github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/kr/fs v0.1.0 h1:Jskdu9ieNAYnjxsi0LbQp1ulIKZV1LAFgK1tWhpZgl8=
 github.com/kr/fs v0.1.0/go.mod h1:FFnZGqtBN9Gxj7eW1uZ42v5BccTP0vu6NEaFoC2HwRg=
+github.com/nostalume/mountweave v0.6.0 h1:nfFLSUF/yZTeFeG8EncreqgPWFbthmYoTdn/fgv3HG0=
+github.com/nostalume/mountweave v0.6.0/go.mod h1:U6Rli9U0iMRxB23M4CU09Fl6dCUNhljRiKQVAjrL5v8=
+github.com/nostalume/mountweave/drivers/sftp v0.1.1 h1:XHf1a4PoaHO7sw2E/j+cOOiC7S2tuo3oC9jXJwbLzNs=
+github.com/nostalume/mountweave/drivers/sftp v0.1.1/go.mod h1:3CNhc6vd0AkqALNuasREbP6M67aeIRFy4rcIRzQcdPg=
 github.com/pkg/sftp v1.13.12 h1:Myhzy/ZzLPnCtE2F2WtDHsgs8RfgMnH2gfbHuCJhkMU=
 github.com/pkg/sftp v1.13.12/go.mod h1:uNkH9roSXglNJqM+glJJi+TQXQUm0fXFWqCFmT8hsN0=
 github.com/pkg/sftp/v2 v2.0.0-alpha2 h1:BNLMebIYmcTEqlM30TFEaIc3ICpeaPVCeDniARthgo4=

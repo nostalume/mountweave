@@ -128,34 +128,19 @@ func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (item,
 	if err := core.ValidatePath(p); err != nil {
 		return item{}, err
 	}
-	current := item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}
-	if p == "/" {
-		return current, nil
-	}
-	for _, name := range strings.Split(p[1:], "/") {
-		if current.meta.Kind != core.Directory {
+	return childscan.Resolve(ctx, p, item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}, func(ctx context.Context, parent item, name string) (item, error) {
+		if parent.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		scan := listing{driver: d, parent: current.ID}
-		found, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) (string, string) { return f.ID, f.Name })
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = found
-	}
-	return current, nil
+		scan := listing{driver: d, parent: parent.ID}
+		return childscan.Find(ctx, name, scan.next, func(f item) (string, string) { return f.ID, f.Name })
+	})
 }
 
 func (d *Driver) Stat(ctx context.Context, address core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
-	if len(selections) > 1 {
-		return core.Metadata{}, core.Fail(core.InvalidRequest, nil)
-	}
-	var selection core.ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
+	selection, selectionErr := core.ParseReadSelection(selections)
+	if selectionErr != nil {
+		return core.Metadata{}, selectionErr
 	}
 	if selection.Version != "" {
 		return core.Metadata{}, core.Fail(core.UnsupportedOperation, nil)

@@ -35,20 +35,19 @@ func fileSize(raw json.RawMessage) (int64, error) {
 }
 
 type listing struct {
-	driver        *Driver
-	parent, token string
-	seen          map[string]struct{}
-	done          bool
+	driver *Driver
+	parent string
+	tokens childscan.PageTokens
 }
 
 func (s *listing) next(ctx context.Context) ([]nativeItem, error) {
-	if s.done {
+	if s.tokens.Done {
 		return nil, io.EOF
 	}
 	query := url.Values{"parent_id": {s.parent}, "limit": {"100"},
 		"filters": {`{"trashed":{"eq":false},"phase":{"eq":"PHASE_TYPE_COMPLETE"}}`}}
-	if s.token != "" {
-		query.Set("page_token", s.token)
+	if s.tokens.Current != "" {
+		query.Set("page_token", s.tokens.Current)
 	}
 	var page struct {
 		Files []nativeItem
@@ -82,46 +81,22 @@ func (s *listing) next(ctx context.Context) ([]nativeItem, error) {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("unknown PikPak item kind"))
 		}
 	}
-	if page.Next == "" {
-		s.done, s.seen = true, nil
-		return page.Files, io.EOF
-	}
-	if _, repeated := s.seen[page.Next]; repeated {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("PikPak repeated a page token"))
-	}
-	if s.seen == nil {
-		s.seen = make(map[string]struct{})
-	}
-	s.seen[page.Next] = struct{}{}
-	s.token = page.Next
-	return page.Files, nil
+	return childscan.TokenPage(&s.tokens, page.Next, page.Files, "PikPak repeated a page token")
 }
 
 func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (nativeItem, error) {
 	if err := d.check(ctx, address); err != nil {
 		return nativeItem{}, err
 	}
-	current := nativeItem{ID: d.root, meta: core.Metadata{Kind: core.Directory}}
-	if address.Value() == "/" {
-		return current, nil
-	}
-	for _, name := range strings.Split(address.Value()[1:], "/") {
-		if current.meta.Kind != core.Directory {
+	return childscan.Resolve(ctx, address.Value(), nativeItem{ID: d.root, meta: core.Metadata{Kind: core.Directory}}, func(ctx context.Context, parent nativeItem, name string) (nativeItem, error) {
+		if parent.meta.Kind != core.Directory {
 			return nativeItem{}, core.Fail(core.NotDirectory, nil)
 		}
-		scan := listing{driver: d, parent: current.ID}
-		child, found, err := childscan.Unique(ctx, name, scan.next, func(f nativeItem) (string, string) {
+		scan := listing{driver: d, parent: parent.ID}
+		return childscan.Find(ctx, name, scan.next, func(f nativeItem) (string, string) {
 			return f.ID, f.Name
 		})
-		if err != nil {
-			return nativeItem{}, err
-		}
-		if !found {
-			return nativeItem{}, core.Fail(core.NotFound, nil)
-		}
-		current = child
-	}
-	return current, nil
+	})
 }
 
 func (d *Driver) Stat(ctx context.Context, address core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
@@ -177,7 +152,7 @@ func (i *iterator) Next(ctx context.Context, n int) (_ []core.Metadata, err erro
 	defer func() {
 		if i.files != nil && err != nil && err != io.EOF {
 			i.cancel()
-			i.files, i.scan.seen = nil, nil
+			i.files, i.scan.tokens = nil, childscan.PageTokens{}
 		}
 		i.mu.Unlock()
 	}()
@@ -201,7 +176,7 @@ func (i *iterator) Next(ctx context.Context, n int) (_ []core.Metadata, err erro
 // response budget. Nonterminal empty pages still retain a page token.
 func (i *iterator) retain(items []nativeItem, more bool) error {
 	if more {
-		i.left -= int64(len(i.scan.token)) + 64
+		i.left -= int64(len(i.scan.tokens.Current)) + 64
 	}
 	for _, item := range items {
 		if _, exists := i.files[item.Name]; exists {
@@ -226,7 +201,7 @@ func (i *iterator) retain(items []nativeItem, more bool) error {
 func (i *iterator) Close() error {
 	i.cancel()
 	i.mu.Lock()
-	i.files, i.scan.seen = nil, nil
+	i.files, i.scan.tokens = nil, childscan.PageTokens{}
 	i.mu.Unlock()
 	return nil
 }
@@ -245,7 +220,7 @@ func (d *Driver) OpenDirectory(ctx context.Context, address core.NativeAddress) 
 func (s *directoryScope) OpenFile(ctx context.Context, name string) (core.Opened, error) {
 	s.mu.Lock()
 	ref, found := s.files[name]
-	ready := s.life.Err() == nil && s.scan.done
+	ready := s.life.Err() == nil && s.scan.tokens.Done
 	s.mu.Unlock()
 	if !ready || !core.ValidName(name) {
 		return core.Opened{}, core.Fail(core.InvalidRequest, nil)

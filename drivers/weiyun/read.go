@@ -295,7 +295,7 @@ func (d *Driver) Open(ctx context.Context, address core.NativeAddress, o core.Op
 			return nil, err
 		}
 		u, err := url.Parse(raw)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" || u.Fragment != "" {
+		if err != nil || !httpcontent.IsHTTPS(u) {
 			return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("invalid Weiyun download URL"))
 		}
 		host := strings.ToLower(u.Hostname())

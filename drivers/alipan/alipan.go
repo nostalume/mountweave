@@ -153,10 +153,7 @@ func openDriver(ctx context.Context, opts Options, proof *credential.Token) (*Dr
 	if err != nil || rootPath == "" {
 		return d, err
 	}
-	root, err := d.resolve(ctx, rootPath)
-	if err == nil && root.Type != "folder" {
-		err = core.Fail(core.NotDirectory, nil)
-	}
+	root, err := d.resolveFolder(ctx, rootPath)
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -409,16 +406,29 @@ func (d *Driver) Enumerate(ctx context.Context, pAddress core.NativeQuery) (core
 	if pAddress.Address().Namespace() != core.TreeNamespace || pAddress.Delimiter() != "" || pAddress.StartAfter() != "" {
 		return nil, core.Fail(core.UnsupportedOperation, nil)
 	}
-	p := pAddress.Address().Value()
-
-	f, err := d.resolve(ctx, p)
+	f, err := d.resolveFolder(ctx, pAddress.Address().Value())
 	if err != nil {
 		return nil, err
 	}
-	if f.Type != "folder" {
-		return nil, core.Fail(core.NotDirectory, nil)
-	}
 	return &iterator{driver: d, parent: f.ID}, nil
+}
+
+func (d *Driver) resolveFolder(ctx context.Context, p string) (nativeFile, error) {
+	f, err := d.resolve(ctx, p)
+	if err == nil && f.Type != "folder" {
+		err = core.Fail(core.NotDirectory, nil)
+	}
+	return f, err
+}
+
+type entryRef struct {
+	id              string
+	size            *int64
+	regular, frozen bool
+}
+
+func (f nativeFile) reference() entryRef {
+	return entryRef{id: f.ID, size: f.Size, regular: f.Type == "file", frozen: f.PunishFlag == 2}
 }
 
 type iterator struct {
@@ -427,10 +437,10 @@ type iterator struct {
 	checkpoint     string
 	pages          uint64
 	done, closed   bool
-	files          map[string]nativeFile
+	children       map[string]entryRef
 }
 
-func (i *iterator) Close() error { i.closed = true; i.files = nil; return nil }
+func (i *iterator) Close() error { i.closed = true; i.children = nil; return nil }
 func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	batch, err := i.next(ctx, n)
 	if err != nil && err != io.EOF {
@@ -466,15 +476,15 @@ func (i *iterator) next(ctx context.Context, n int) ([]nativeFile, error) {
 	if next != "" && next == i.checkpoint {
 		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("native continuation cycle"))
 	}
-	if i.files != nil {
+	if i.children != nil {
 		for _, f := range batch {
-			if previous, exists := i.files[f.Name]; exists {
-				if previous.ID == f.ID {
+			if previous, exists := i.children[f.Name]; exists {
+				if previous.id == f.ID {
 					return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("native child identity repeated"))
 				}
 				return nil, core.Fail(core.PathAmbiguous, nil)
 			}
-			i.files[f.Name] = f
+			i.children[f.Name] = f.reference()
 		}
 	}
 	i.marker, i.done = next, next == ""
@@ -644,25 +654,22 @@ func (d *Driver) Open(ctx context.Context, pAddress core.NativeAddress, options 
 	if err := options.Selection.Check(core.Evidence{}); err != nil {
 		return core.Opened{}, err
 	}
-	return d.openFile(ctx, f, options.Range)
+	return d.openFile(ctx, f.Name, f.reference(), options.Range)
 }
 
-func (d *Driver) openFile(ctx context.Context, f nativeFile, wanted *core.Range) (core.Opened, error) {
+func (d *Driver) openFile(ctx context.Context, name string, ref entryRef, wanted *core.Range) (core.Opened, error) {
 	if err := d.admit(ctx, "/"); err != nil {
 		return core.Opened{}, err
 	}
-	if f.Type != "file" {
-		return core.Opened{}, core.Fail(core.NotFile, nil)
-	}
 	// A frozen file's grant can point to a notice instead of the original bytes.
-	if f.PunishFlag == 2 {
+	if ref.frozen {
 		return core.Opened{}, core.Fail(core.UpstreamAccessDenied, errors.New("Aliyun Drive file is frozen"))
 	}
 	var link struct {
 		URL    string `json:"url"`
 		Method string `json:"method"`
 	}
-	input := map[string]string{"drive_id": d.opts.DriveID, "file_id": f.ID}
+	input := map[string]string{"drive_id": d.opts.DriveID, "file_id": ref.id}
 	var err error
 	if d.website != nil {
 		err = d.website.request(ctx, "download", input, &link)
@@ -700,14 +707,14 @@ func (d *Driver) openFile(ctx context.Context, f nativeFile, wanted *core.Range)
 		return core.Opened{}, httpcontent.UpstreamIOError(err)
 	}
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent && response.StatusCode != http.StatusRequestedRangeNotSatisfiable {
-		return core.Opened{Metadata: core.Metadata{Name: f.Name, Kind: core.File}, Body: response.Body}, statusError(response.StatusCode, "", nil)
+		return core.Opened{Metadata: core.Metadata{Name: name, Kind: core.File}, Body: response.Body}, statusError(response.StatusCode, "", nil)
 	}
 	var opened core.Opened
-	if d.website != nil && f.Size != nil {
-		opened, err = httpcontent.OpenSized(response, wanted, *f.Size)
+	if d.website != nil && ref.size != nil {
+		opened, err = httpcontent.OpenSized(response, wanted, *ref.size)
 	} else {
 		opened, err = httpcontent.Open(response, wanted)
 	}
-	opened.Metadata.Name = f.Name
+	opened.Metadata.Name = name
 	return opened, err
 }

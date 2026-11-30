@@ -401,12 +401,9 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, o core.OpenOpti
 		}
 		return core.Opened{}, errors.Join(failure, ctx.Err())
 	}
-	switch response.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-	default:
-		return core.Opened{}, errors.Join(statusError(response.StatusCode, nil), d.cleanup.CloseBody(response.Body))
-	}
-	opened, err := d.cleanup.OpenBody(response, o.Range, path.Base(p.Value()))
+	opened, err := d.cleanup.OpenDownload(response, o.Range, path.Base(p.Value()), func(status int) error {
+		return statusError(status, nil)
+	})
 	if err != nil {
 		return core.Opened{}, err
 	}

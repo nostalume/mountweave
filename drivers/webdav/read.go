@@ -25,12 +25,9 @@ func (d *Driver) stat(ctx context.Context, target *url.URL) (meta core.Metadata,
 }
 
 func (d *Driver) Stat(ctx context.Context, p core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
-	if len(selections) > 1 {
-		return core.Metadata{}, core.Fail(core.InvalidRequest, nil)
-	}
-	var selection core.ReadSelection
-	if len(selections) == 1 {
-		selection = selections[0]
+	selection, selectionErr := core.ParseReadSelection(selections)
+	if selectionErr != nil {
+		return core.Metadata{}, selectionErr
 	}
 	if selection.Version != "" {
 		return core.Metadata{}, core.Fail(core.UnsupportedOperation, nil)
@@ -90,7 +87,7 @@ func (d *Driver) Open(ctx context.Context, p core.NativeAddress, options core.Op
 			evidence := core.Evidence{Validator: core.Validator{Tag: response.Header.Get("ETag")}}
 			return opened, core.Fail(core.PreconditionFailed, &core.ConditionFailure{Negative: true, Evidence: evidence})
 		}
-		return opened, statusError(http.MethodGet, response.StatusCode)
+		return opened, responseError(response)
 	}
 	opened, err = httpcontent.Open(response, options.Range)
 	opened.Metadata.Name = meta.Name

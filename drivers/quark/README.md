@@ -26,7 +26,8 @@ profile reference to check future opens. The caller owns the session until
 
 The website Driver verifies the account, folder and first listing page. It
 uses the site's 50-item pages and checks the reported total. The caller's
-`WebsiteTransfer` opens the matched browser response stream. The Driver
+`WebsiteTransfer` opens the matched browser response stream. The separately
+versioned [CDP adapter](cdp/transfer.go) implements this transfer for CLI. The Driver
 checks the download grant, original-file metadata and byte-range response
 before returning the stream.
 

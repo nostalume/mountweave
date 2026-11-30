@@ -81,6 +81,9 @@ func TestSourceThroughExistingExport(t *testing.T) {
 				t.Error("native recursive DELETE did not send Depth: infinity")
 			}
 			if status := int(deleteStatus.Swap(0)); status != 0 {
+				if status == http.StatusUnauthorized {
+					w.Header().Set("WWW-Authenticate", `Basic realm="fixture"`)
+				}
 				if status == http.StatusTemporaryRedirect {
 					w.Header().Set("Location", foreign.URL+"/folder")
 				}
@@ -206,6 +209,16 @@ func TestSourceThroughExistingExport(t *testing.T) {
 		if changed.Change.Effect != core.Unknown || err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", status)) ||
 			deleteStatus.Load() != 0 {
 			t.Fatalf("unconfirmed recursive DELETE: %+v %v", changed, err)
+		}
+	}
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		deleteStatus.Store(int32(status))
+		changed, err := c.RemoveTree(ctx, "alice", folder, treeLimits, recursive)
+		var refusal *core.Error
+		if changed.Change.Effect != core.Unchanged || !errors.As(err, &refusal) ||
+			refusal.Code != core.UpstreamAccessDenied ||
+			(core.CodeOf(refusal.Cause) == core.Unauthenticated) != (status == http.StatusUnauthorized) {
+			t.Fatalf("status %d: %+v %v", status, changed, err)
 		}
 	}
 	if changed, err := c.RemoveTree(ctx, "alice", folder, treeLimits, recursive); err != nil || changed.Change.Effect != core.Applied {

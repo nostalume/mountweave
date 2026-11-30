@@ -6,12 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/xml"
 	"errors"
-	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -280,18 +277,11 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request, actor core.Princi
 	metadata(w.Header(), result.Length, result.Entry.ModifiedAt)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Accept-Ranges", "bytes")
-	status := http.StatusOK
-	if result.Range != nil {
-		cr := result.Range
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", cr.Start, cr.End, cr.Total))
-		status = http.StatusPartialContent
-	}
-	w.WriteHeader(status)
-	_, err = io.Copy(w, result.Body)
-	if err := errors.Join(err, result.Body.Close()); err != nil {
+	copyErr, closeErr := httpwire.WriteBody(w, result)
+	if err := errors.Join(copyErr, closeErr); err != nil {
 		h.observe(r, err, nil)
 	}
-	if err != nil {
+	if copyErr != nil {
 		panic(http.ErrAbortHandler)
 	}
 	return nil
@@ -307,9 +297,7 @@ func evidence(h http.Header, e core.Evidence) {
 }
 
 func metadata(h http.Header, size *int64, modified *time.Time) {
-	if size != nil {
-		h.Set("Content-Length", strconv.FormatInt(*size, 10))
-	}
+	httpwire.LengthHeader(h, size)
 	if modified != nil {
 		h.Set("Last-Modified", modified.UTC().Format(http.TimeFormat))
 	}
@@ -365,10 +353,7 @@ func (h *Handler) fail(w http.ResponseWriter, r *http.Request, err error, change
 			status, code = http.StatusBadRequest, "InvalidArgument"
 		case core.InvalidRange, core.RangeNotSatisfiable:
 			status, code = http.StatusRequestedRangeNotSatisfiable, "InvalidRange"
-			var f *core.Error
-			if errors.As(err, &f) && f.Total != nil {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", *f.Total))
-			}
+			httpwire.RangeErrorHeader(w.Header(), err)
 		case core.CapacityExceeded, core.UpstreamThrottled, core.MountUnavailable:
 			status, code = http.StatusServiceUnavailable, "ServiceUnavailable"
 		case core.UpstreamTimeout:

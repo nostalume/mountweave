@@ -254,7 +254,10 @@ func ValidName(s string) bool {
 	return true
 }
 
-func Within(p, root string) bool { return root == "/" || p == root || strings.HasPrefix(p, root+"/") }
+func Within(p, root string) bool {
+	return root == "/" || p == root ||
+		len(p) > len(root) && p[len(root)] == '/' && strings.HasPrefix(p, root)
+}
 
 func childPath(parent, name string) string {
 	if parent == "/" {

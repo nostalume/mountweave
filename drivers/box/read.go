@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -28,11 +27,10 @@ type listing struct {
 	d      *Driver
 	parent string // Empty selects the account recycle bin.
 	tokens childscan.PageTokens
-	done   bool
 }
 
 func (s *listing) next(ctx context.Context) ([]item, error) {
-	if s.done {
+	if s.tokens.Done {
 		return nil, io.EOF
 	}
 	parent, fields := s.parent, "id,type,name,parent,size,modified_at"
@@ -79,41 +77,22 @@ func (s *listing) next(ctx context.Context) ([]item, error) {
 			f.meta.Recycle = &core.RecycleInfo{DeletedAt: f.Deleted}
 		}
 	}
-	if !s.tokens.Advance(page.Next) {
-		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("Box repeated a page marker"))
-	}
-	s.done = page.Next == ""
-	if s.done {
-		return page.Entries, io.EOF
-	}
-	return page.Entries, nil
+	return childscan.TokenPage(&s.tokens, page.Next, page.Entries, "Box repeated a page marker")
 }
 
 func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (item, error) {
 	if err := d.check(ctx, address); err != nil {
 		return item{}, err
 	}
-	current := item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}
-	if address.Value() == "/" {
-		return current, nil
-	}
-	for name := range strings.SplitSeq(address.Value()[1:], "/") {
-		if current.meta.Kind != core.Directory {
+	return childscan.Resolve(ctx, address.Value(), item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}, func(ctx context.Context, parent item, name string) (item, error) {
+		if parent.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		scan := listing{d: d, parent: current.ID}
-		found, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) ([2]string, string) {
+		scan := listing{d: d, parent: parent.ID}
+		return childscan.Find(ctx, name, scan.next, func(f item) ([2]string, string) {
 			return [2]string{f.Type, f.ID}, f.Name
 		})
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = found
-	}
-	return current, nil
+	})
 }
 
 func (d *Driver) Stat(ctx context.Context, a core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {

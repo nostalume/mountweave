@@ -190,28 +190,18 @@ func TestWebsiteRecycleReceipt(t *testing.T) {
 	if _, err := driver.EnumerateTrash(ctx, core.NativePath("/child")); core.CodeOf(err) != core.UnsupportedOperation {
 		t.Fatalf("child admitted the personal recycle bin: %v", err)
 	}
-	receipt.Directory = "/"
-	receipt.Body = []byte(`{"errno":0,"list":[` + first + `]}`)
-	ordinary, err := driver.EnumerateTrash(ctx, core.NativePath("/"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	batch, err := ordinary.Next(ctx, 1)
-	_ = ordinary.Close()
-	if core.CodeOf(err) != core.InvalidUpstreamResponse || len(batch) != 0 {
-		t.Fatalf("ordinary directory receipt admitted as trash: %v", err)
-	}
-	receipt.Directory = ""
 	for _, tc := range []struct {
-		name, rows string
-		code       core.Code
+		name, rows, directory string
+		code                  core.Code
 	}{
-		{"same path, distinct native identities", first + `,{"fs_id":9007199254740992,"path":"/old/file","isdir":0}`, ""},
-		{"same native identity", first + "," + first, core.InvalidUpstreamResponse},
-		{"identity and path on different rows", `{"fs_id":10,"isdir":0},{"isdir":0,"path":"/old/file"}`, core.InvalidUpstreamResponse},
-		{"noncanonical original path", `{"fs_id":1,"path":"/old/../file","isdir":0}`, core.InvalidUpstreamResponse},
-		{"invalid deletion time", `{"fs_id":1,"path":"/old/file","isdir":0,"server_mtime":253402300800}`, core.InvalidUpstreamResponse},
+		{"ordinary directory receipt", first, "/", core.InvalidUpstreamResponse},
+		{"same path, distinct native identities", first + `,{"fs_id":9007199254740992,"path":"/old/file","isdir":0}`, "", ""},
+		{"same native identity", first + "," + first, "", core.InvalidUpstreamResponse},
+		{"identity and path on different rows", `{"fs_id":10,"isdir":0},{"isdir":0,"path":"/old/file"}`, "", core.InvalidUpstreamResponse},
+		{"noncanonical original path", `{"fs_id":1,"path":"/old/../file","isdir":0}`, "", core.InvalidUpstreamResponse},
+		{"invalid deletion time", `{"fs_id":1,"path":"/old/file","isdir":0,"server_mtime":253402300800}`, "", core.InvalidUpstreamResponse},
 	} {
+		receipt.Directory = tc.directory
 		receipt.Body = []byte(`{"errno":0,"list":[` + tc.rows + `]}`)
 		iter, err := driver.EnumerateTrash(ctx, core.NativePath("/"))
 		if err != nil {

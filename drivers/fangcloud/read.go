@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -153,33 +152,21 @@ func (s *listing) next(ctx context.Context) ([]item, error) {
 }
 
 func (d *Driver) resolve(ctx context.Context, path string) (item, error) {
-	current := d.root
-	if path == "/" {
-		return current, nil
-	}
-	for _, name := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
-		if current.meta.Kind != core.Directory {
+	return childscan.Resolve(ctx, path, d.root, func(ctx context.Context, parent item, name string) (item, error) {
+		if parent.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		scan := listing{d: d, parent: current.ID}
+		scan := listing{d: d, parent: parent.ID}
 		next := func(call context.Context) ([]item, error) {
 			if d.resolvePages > 0 && scan.page >= int64(d.resolvePages) {
 				return nil, core.Fail(core.ResolutionBudgetExceeded, nil)
 			}
 			return scan.next(call)
 		}
-		found, exists, err := childscan.Unique(ctx, name, next, func(f item) (string, string) {
+		return childscan.Find(ctx, name, next, func(f item) (string, string) {
 			return f.Type + ":" + strconv.FormatInt(f.ID, 10), f.Name
 		})
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		current = found
-	}
-	return current, nil
+	})
 }
 
 func (d *Driver) Stat(ctx context.Context, address core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
@@ -324,11 +311,7 @@ func (d *Driver) Open(ctx context.Context, address core.NativeAddress, o core.Op
 	if err != nil {
 		return core.Opened{}, err
 	}
-	switch response.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		return d.protected.OpenBody(response, o.Range, f.Name)
-	default:
-		return core.Opened{}, errors.Join(core.Fail(core.UpstreamFailure,
-			fmt.Errorf("Fangcloud content returned HTTP %d", response.StatusCode)), d.protected.CloseBody(response.Body))
-	}
+	return d.protected.OpenDownload(response, o.Range, f.Name, func(status int) error {
+		return core.Fail(core.UpstreamFailure, fmt.Errorf("Fangcloud content returned HTTP %d", status))
+	})
 }

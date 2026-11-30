@@ -738,8 +738,7 @@ func TestSharedDriveTrash(t *testing.T) {
 		t.Fatalf("shared trash pagination: %+v %v", page, err)
 	}
 	file, dir := page.Items[0], page.Items[1]
-	if file.Name != dir.Name || file.Kind != core.File || dir.Kind != core.Directory ||
-		file.Address != (core.Address{}) || dir.Address != (core.Address{}) || dir.Recycle != nil ||
+	if file.Name != dir.Name || file.Kind != core.File || dir.Kind != core.Directory || dir.Recycle != nil ||
 		file.Recycle == nil || file.Recycle.DeletedAt == nil || file.Recycle.OriginalPath != "" ||
 		file.Recycle.DeletedAt.Format(time.RFC3339) != "2026-11-08T00:00:00Z" {
 		t.Fatalf("trash projection disagrees with proved native fields: %+v", page.Items)

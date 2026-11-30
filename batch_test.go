@@ -84,14 +84,8 @@ func TestBoundedBatches(t *testing.T) {
 		from, to := t.TempDir(), t.TempDir()
 		write(t, from, "a", []byte("payload"))
 		c := copyCore(t, copyPermit)
-		source, err := local.New(from)
-		if err != nil {
-			t.Fatal(err)
-		}
-		target, err := local.New(to)
-		if err != nil {
-			t.Fatal(err)
-		}
+		source := newLocal(t, from)
+		target := newLocal(t, to)
 		installCopyMount(t, c, "/from", source)
 		return c, target, to
 	}

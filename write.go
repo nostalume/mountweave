@@ -86,10 +86,7 @@ func (c *Core) writeUse(u *use, input io.Reader, length *int64, write WriteOptio
 		return Change{Effect: Unchanged}, err
 	}
 	defer u.release()
-	if length != nil {
-		n := *length
-		length = &n
-	}
+	length = copyPointer(length)
 	rel := u.native()
 	if write.Continuation != nil {
 		writer, ok := u.mount.driver.(ContinuableWriter)

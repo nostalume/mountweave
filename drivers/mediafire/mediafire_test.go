@@ -270,6 +270,11 @@ func (s websiteFixture) Download(_ context.Context, f WebsiteFile) (WebsiteDownl
 	return s.download(f)
 }
 
+func websiteListingBody(folder, kind, encodedChunk, rows string) json.RawMessage {
+	return json.RawMessage(fmt.Sprintf(`{"response":{"action":"folder/get_content","result":"Success","folder_content":{
+		"folderkey":%q,"content_type":%q,"chunk_number":%s,"more_chunks":"no",%q:[%s]}}}`, folder, kind, encodedChunk, kind, rows))
+}
+
 func TestScopedOrdinaryWebsiteDownload(t *testing.T) {
 	const account, name, key, body = "bound", "sample.zip", "sample", "original"
 	const landing = "https://www.mediafire.com/file/sample/sample.zip/file"
@@ -297,10 +302,7 @@ func TestScopedOrdinaryWebsiteDownload(t *testing.T) {
 				}
 				rows = fmt.Sprintf(`{"quickkey":%q,"filename":%q,"size":"%d","links":{"normal_download":%q}}`, key, name, len(body), link)
 			}
-			data := fmt.Sprintf(`{"response":{"action":"folder/get_content","result":"Success",
-				"folder_content":{"folderkey":%q,"content_type":%q,"chunk_number":"1","more_chunks":"no",%q:[%s]}}}`,
-				folder, q.ContentType, q.ContentType, rows)
-			return WebsitePage{Account: subject, Status: 200, Body: []byte(data)}, nil
+			return WebsitePage{Account: subject, Status: 200, Body: websiteListingBody(folder, q.ContentType, `"1"`, rows)}, nil
 		},
 		download: func(f WebsiteFile) (WebsiteDownload, error) {
 			if f != (WebsiteFile{Account: account, ID: key, Name: name, URL: landing, Size: int64(len(body))}) {
@@ -490,10 +492,7 @@ func TestBrowserWebsiteFolderMutations(t *testing.T) {
 				rows += `,{"quickkey":"existingfile123","filename":"sample (1).zip","size":"1"}`
 			}
 		}
-		data := fmt.Sprintf(`{"response":{"action":"folder/get_content","result":"Success","folder_content":{
-			"folderkey":%q,"content_type":%q,"chunk_number":"1","more_chunks":"no",%q:[%s]}}}`,
-			q.List.FolderKey, q.List.ContentType, q.List.ContentType, rows)
-		return json.Marshal(browserReply{Account: account, Status: 200, Body: json.RawMessage(data)})
+		return json.Marshal(browserReply{Account: account, Status: 200, Body: websiteListingBody(q.List.FolderKey, q.List.ContentType, `"1"`, rows)})
 	}, nil, nil)
 	ctx := t.Context()
 	d, err := OpenWebsite(ctx, WebsiteOptions{Session: session, Account: account, Release: func() error { return nil }})
@@ -618,13 +617,11 @@ func TestBrowserWebsiteTrash(t *testing.T) {
 		result := browserReply{Account: account, Status: http.StatusOK}
 		switch q.Operation {
 		case "list":
-			rows := "[]"
+			var rows string
 			if q.List.FolderKey == "myfiles" && q.List.ContentType == "folders" {
-				rows = fmt.Sprintf(`[{"folderkey":%q,"name":"private"}]`, folderKey)
+				rows = fmt.Sprintf(`{"folderkey":%q,"name":"private"}`, folderKey)
 			}
-			result.Body = json.RawMessage(fmt.Sprintf(`{"response":{"action":"folder/get_content","result":"Success","folder_content":{
-                "folderkey":%q,"content_type":%q,"chunk_number":1,"more_chunks":"no",%q:%s}}}`,
-				q.List.FolderKey, q.List.ContentType, q.List.ContentType, rows))
+			result.Body = websiteListingBody(q.List.FolderKey, q.List.ContentType, "1", rows)
 		case "list-trash":
 			calls++
 			if q.Account != account || !strings.Contains(script, "/api/1.5/device/get_trash.php") {
@@ -749,14 +746,14 @@ func TestBrowserWebsiteCreate(t *testing.T) {
 				}
 				r := browserReply{Account: account, Status: 200}
 				if q.Operation == "list" {
-					rows := "[]"
+					var rows string
 					if q.List.ContentType == "folders" && test.name == "directory duplicate" {
-						rows = fmt.Sprintf(`[{"folderkey":"collisiondir1","name":%q}]`, name)
+						rows = fmt.Sprintf(`{"folderkey":"collisiondir1","name":%q}`, name)
 					}
 					if q.List.ContentType == "files" && polls > 0 && test.name == "confirmed" {
-						rows = fmt.Sprintf(`[{"quickkey":%q,"filename":%q,"size":"6"}]`, key, name)
+						rows = fmt.Sprintf(`{"quickkey":%q,"filename":%q,"size":"6"}`, key, name)
 					}
-					r.Body = json.RawMessage(fmt.Sprintf(`{"response":{"action":"folder/get_content","result":"Success","folder_content":{"folderkey":"myfiles","content_type":%q,"chunk_number":"1","more_chunks":"no",%q:%s}}}`, q.List.ContentType, q.List.ContentType, rows))
+					r.Body = websiteListingBody("myfiles", q.List.ContentType, `"1"`, rows)
 					return json.Marshal(r)
 				}
 				u := q.Upload

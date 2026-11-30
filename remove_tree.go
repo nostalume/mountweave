@@ -177,11 +177,7 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 		if policy.Disposition == RemovePermanent {
 			// Selection already admitted the purge grant. Native traversal also
 			// requires the whole-tree grant on the same bound directory.
-			err = c.authorizeChecked(ctx, p, RemoveTreeAction, targetAddress)
-			if err == nil {
-				err = c.authorizeBinding(ctx, p, RemoveTreeAction, root.location)
-			}
-			if err != nil {
+			if err := c.authorizeResolved(ctx, p, RemoveTreeAction, targetAddress, root.location); err != nil {
 				root.release()
 				return result, err
 			}
@@ -254,10 +250,7 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 			}
 			grant = &location{binding: at.binding, path: at.base}
 		}
-		if err := c.authorizeChecked(ctx, p, RemoveTreeAction, Path(grant.visible())); err != nil {
-			return nil, err
-		}
-		if err := c.authorizeBinding(ctx, p, RemoveTreeAction, grant); err != nil {
+		if err := c.authorizeResolved(ctx, p, RemoveTreeAction, Path(grant.visible()), grant); err != nil {
 			return nil, err
 		}
 		c.mu.Lock()

@@ -191,9 +191,7 @@ func (c *Core) finishChange(u *use, result Change, err error, allowIdle ...bool)
 	if err == nil && result.Effect != Applied && !idle {
 		err = Fail(InvalidUpstreamResponse, errors.New("mutation did not confirm completion"))
 	}
-	if cause := u.ctx.Err(); cause != nil && !errors.Is(err, cause) {
-		err = errors.Join(err, cause)
-	}
+	err = observedCause(u.ctx, err)
 	if result.Effect != Unchanged {
 		c.mu.Lock()
 		u.mount.revision++

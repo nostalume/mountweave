@@ -20,7 +20,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -263,15 +262,7 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request, p core.Principal,
 		return
 	}
 	contentHeaders(w, opened.Entry, opened.Length)
-	status := http.StatusOK
-	if opened.Range != nil {
-		status = http.StatusPartialContent
-		actual := opened.Range
-		w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(actual.Start, 10)+"-"+strconv.FormatInt(actual.End, 10)+"/"+strconv.FormatInt(actual.Total, 10))
-	}
-	w.WriteHeader(status)
-	_, copyErr := io.Copy(w, opened.Body)
-	closeErr := opened.Body.Close()
+	copyErr, closeErr := httpwire.WriteBody(w, opened)
 	if copyErr != nil || closeErr != nil {
 		panic(http.ErrAbortHandler)
 	}
@@ -281,9 +272,7 @@ func contentHeaders(w http.ResponseWriter, entry core.Entry, length *int64) {
 	httpwire.EvidenceHeaders(w, entry.Evidence)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Accept-Ranges", "bytes")
-	if length != nil {
-		w.Header().Set("Content-Length", strconv.FormatInt(*length, 10))
-	}
+	httpwire.LengthHeader(w.Header(), length)
 	if entry.ModifiedAt != nil {
 		w.Header().Set("Last-Modified", entry.ModifiedAt.UTC().Format(http.TimeFormat))
 	}
@@ -309,11 +298,8 @@ func (h *Handler) failure(w http.ResponseWriter, r *http.Request, err error) {
 	if core.CodeOf(err) == core.NotFound && (r.Method == "PUT" || r.Method == "MKCOL") {
 		status = 409
 	}
-	if status == 416 {
-		var detail *core.Error
-		if errors.As(err, &detail) && detail.Total != nil {
-			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(*detail.Total, 10))
-		}
+	if status == http.StatusRequestedRangeNotSatisfiable {
+		httpwire.RangeErrorHeader(w.Header(), err)
 	}
 	fail(w, status, string(core.CodeOf(err)))
 }

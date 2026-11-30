@@ -398,13 +398,8 @@ func (t *transfer) list(output io.Writer) (err, fatal error) {
 		if p.NextCursor != nil {
 			cursor = *p.NextCursor
 		}
-		remaining := t.x.options.Limits.PageNameBytes
-		for _, e := range p.Items {
-			n := fileview.NameBytes(e)
-			if n > remaining {
-				return core.Fail(core.ResponseBudgetExceeded, nil), nil
-			}
-			remaining -= n
+		if err := fileview.CheckPageNames(p.Items, t.x.options.Limits.PageNameBytes); err != nil {
+			return err, nil
 		}
 		for _, e := range p.Items {
 			name := e.Name
