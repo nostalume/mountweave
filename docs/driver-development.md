@@ -1,9 +1,26 @@
 # Driver development
 
 Use this guide for a storage source. For a server that exposes mounted files,
-start at the [protocol adapter boundary](architecture.md#where-to-change-behavior).
+see [Export development](protocol-development.md).
 Pick a source from the [capability table](drivers.md) to find its typed options,
 native behavior and tests. A source should work when embedded in any Go host.
+
+## Add a source
+
+1. Identify the native root, names, listing stop condition and original-byte
+   path. Choose the closest existing Driver for those contracts.
+2. Add a package under [drivers](../drivers/). Use typed options for the native
+   endpoint, root and transport. Put dependencies in the owning module. A new
+   module is appropriate when independent versioning or optional dependencies
+   let consumers keep a smaller dependency set. The [Local Driver](../drivers/local/)
+   shows a package in the root module.
+3. Mount the source with Core and test only the native behavior it promises.
+   Add a README with constructor inputs, permissions, limits and supported file
+   actions. Record the capability in the [Driver matrix](drivers.md).
+4. If the source ships in the CLI, add its connection contract and version
+   there after the Core module is available to resolve. Keep prompt flow,
+   local credential persistence and browser process ownership in the CLI.
+   [CLI contribution guide](https://github.com/nostalume/mountweave-cli/blob/main/CONTRIBUTING.md)
 
 ## Follow one file through the Driver
 
@@ -60,17 +77,19 @@ cursor or offset, terminal response and malformed reply. Keep the public
 name occurs on a later page and the old implementation would fail. Check
 cancellation or cleanup when the change can affect it.
 
-For example, to check folder and download behavior in Guangya Pan, run from the
-repository root:
+For example, Guangya Pan's closed fixture binds an account and root, follows
+provider pages and checks the delivered body. From the repository root set
+`GOWORK=off` as described in the [contribution guide](../CONTRIBUTING.md#verify-without-a-workspace), then run the tests.
 
 ```sh
-export GOWORK=off
-go -C drivers/guangyapan test ./...
-go -C drivers/guangyapan vet ./...
+go -C drivers/guangyapan test -mod=readonly -count=1 -v -run TestWebsiteMountBindingPaginationAndOrdinaryBody ./...
+go -C drivers/guangyapan test -mod=readonly ./...
+go -C drivers/guangyapan vet -mod=readonly ./...
 ```
 
 Use loopback or controlled transports and synthetic credentials. Reuse fixtures
 and keep one test per distinct guarantee. When editing a shared Core interface,
-check the affected consumers too. Update the Driver's README for native options
-and limits. Update the capability table for user-visible behavior changes.
+check the affected consumers too. Check rejected construction, cancellation
+and release when your change acquires native resources. Verify an optional
+mutation using the returned effect as well as the error.
 See the [contribution rules](../CONTRIBUTING.md) and [release guide](releases.md).

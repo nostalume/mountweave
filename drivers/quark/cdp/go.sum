@@ -4,9 +4,9 @@ github.com/chromedp/chromedp v0.20.0 h1:faPCf3EpAKQX8OWHhXu1gEcrr658PxV+3E7nhvq7
 github.com/chromedp/chromedp v0.20.0/go.mod h1:6z1Y5FdKUxRzxx2qcC5h1xjaBJrSWrZp1mjgITfNZig=
 github.com/go-json-experiment/json v0.0.0-20260213210345-44df1a37e875 h1:XGPtjxqp0FS8jj1Z7QGcSOSgyq1fUPjNyJXvi3KfI4A=
 github.com/go-json-experiment/json v0.0.0-20260213210345-44df1a37e875/go.mod h1:uNVvRXArCGbZ508SxYYTC5v1JWoz2voff5pm25jU1Ok=
-github.com/nostalume/mountweave v0.6.0 h1:5TH+4QRhKmfjHODs87oHNUz7obu9Ug2WE6oHaoU3U5g=
+github.com/nostalume/mountweave v0.6.0 h1:nfFLSUF/yZTeFeG8EncreqgPWFbthmYoTdn/fgv3HG0=
 github.com/nostalume/mountweave v0.6.0/go.mod h1:U6Rli9U0iMRxB23M4CU09Fl6dCUNhljRiKQVAjrL5v8=
-github.com/nostalume/mountweave/browser v0.2.2 h1:77WDzj1X17Aye7Q2ab6PBOqi4jIErW+Mxm5XXx3CP74=
+github.com/nostalume/mountweave/browser v0.2.2 h1:pklqnik3tU7MtC22l2wR/N52f+53Ti8QPMIh37Vkcvc=
 github.com/nostalume/mountweave/browser v0.2.2/go.mod h1:2oFHExZwclAY56Mo+BAmM/s3tQWMbKhtqtvltUzZUBI=
-github.com/nostalume/mountweave/drivers/quark v0.2.2 h1:jtx6Z/86I0vwoGa3UluKuflEZhysqhF86kEfrQa9Xfw=
+github.com/nostalume/mountweave/drivers/quark v0.2.2 h1:Sh/agtKLwEzGCqF7ba9Tn9pS/uIbja96bBdLL2qy2TU=
 github.com/nostalume/mountweave/drivers/quark v0.2.2/go.mod h1:aQ3J/0JDBRz3yTiKS93+BGyJmT2UWJ2Uod84dTY9jJU=

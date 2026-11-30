@@ -100,10 +100,10 @@ The existing SFTP export requests BoundRead with NoFollow; consequently the sour
 baseline does not yet establish SFTP-export-to-SFTP-source composition. Core Copy
 and ordinary reads/writes use their existing APIs and are covered independently.
 
-Closed tests reuse the existing SFTP export and Local with an in-memory-key SSH
-listener. They cover cancellation isolation, connection reuse, packet ordering,
-partial input/effects and CLOSE receipts. An aliasing server fixture verifies
-case variants cannot bypass exact-name selection. They do not certify a live
-vendor account or every server/filesystem version. The export module is a test-only
-dependency; production code imports no protocol export. Local module replacements
-are for checkout development; no versioned source release is published here.
+The [source interoperability fixture](../../protocols/sftp/source_test.go)
+lives in the SFTP export module. It exercises this source against the export
+and Local with an in-memory SSH key. It covers cancellation isolation,
+connection reuse, packet ordering, partial input and effects, CLOSE receipts,
+and exact-name selection when a server aliases case variants. Run it with the
+[Core test commands](../../CONTRIBUTING.md) after changing either side.
+The source module resolves independently of the export module.

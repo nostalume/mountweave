@@ -1,9 +1,12 @@
 # Driver capabilities
 
-See [Choosing a driver](driver-recommendations.md) for workloads, quotas and setup.
-Each driver reference below lists its configuration and native limits.
-For the common semantics see the [file service specification](specification.md).
-To change a source see [Driver development](driver-development.md).
+This reference describes the Go modules in this checkout. Each Driver page
+covers the native configuration and guarantees of its Go integration. Use the
+[file service specification](specification.md) for shared semantics and the
+[Core contribution guide](../CONTRIBUTING.md) to change a Driver.
+
+For connection methods shipped with the command-line tool, use the
+[CLI source guide](https://github.com/nostalume/mountweave-cli/blob/main/docs/sources.md).
 
 ## Behaviors by driver
 
@@ -96,3 +99,13 @@ also requires safe source deletion.
 | [Teldrive](../drivers/teldrive/README.md) | Active directory and ordinary files from the supported deployment | — |
 | [URL tree](../drivers/urltree/README.md) | Explicit HTTPS directory and file URLs | — |
 | [Yandex Disk](../drivers/yandex/README.md) | Authorized path and ordinary files. Personal drive root supports recycle-bin listing | Mkdir, Subtree |
+
+## Browser adapters
+
+The browser adapters connect a dedicated website session to the corresponding
+Driver's file operations. See [Baidu CDP transport](../drivers/baidupan/cdp/README.md)
+for a standalone adapter reference. The [115](../drivers/pan115/README.md),
+[123 Cloud Drive](../drivers/pan123/README.md) and [Quark](../drivers/quark/README.md)
+Driver pages describe their website contracts. The
+[Quark CDP adapter](../drivers/quark/cdp/transfer.go) lives in a separate Go module
+and supplies the original-file transfer for the CLI's browser connection.

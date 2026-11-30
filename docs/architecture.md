@@ -1,8 +1,8 @@
-# Architecture
+# Core architecture
 
 Mountweave gives applications a common file service over installed storage.
 Hosts choose the storage, visible mounts and access policy. Drivers interpret
-native storage; protocol adapters serve the same Core to clients. The Core
+native storage. Protocol adapters serve the same Core to clients. The Core
 module uses only the Go standard library. Drivers and adapters that need
 external dependencies have separate Go modules.
 
@@ -26,10 +26,11 @@ operation cannot prove; Core preserves that limit in its result.
 
 | Question | Owner and starting point |
 | --- | --- |
-| Which paths, operations or effects should mean the same on every mount? | Core: [file service specification](specification.md) and [Go API contract](../doc.go). |
+| Which paths, operations or effects should mean the same on every mount? | [File service specification](specification.md) and [Go API contract](../doc.go). |
 | How does a service bind a root, page a listing or read the original body? | The [specific Driver](drivers.md), following [Driver development](driver-development.md). |
-| How does a wire request become a file operation, and how is the result reported? | The [protocol adapter](../protocols/). Start with its package contract and client fixtures. JSON HTTP also has an [OpenAPI schema](../api/openapi.json). |
-| How are identities checked, secrets stored, listeners started or mounts configured? | The embedding host. Its deployment settings and credential store stay outside Core. |
+| How does a wire request become a file operation, and how is the result reported? | [Export development](protocol-development.md) and the [owning adapter](../protocols/). JSON HTTP also has an [OpenAPI schema](../api/openapi.json). |
+| How are identities checked, secrets stored, listeners started or mounts configured? | The embedding host. [Go host guide](go-host.md) |
+| Who starts a browser for a web-based source? | The host manages profiles and browser processes. The Driver binds the authenticated service to a native account and root. The optional [browser package](../browser/) supplies reusable CDP helpers. |
 
 WebDAV, FTP, SFTP and S3 have two directions. A source Driver talks to remote
 storage. A server adapter handles incoming clients and can serve any mounted
@@ -51,8 +52,9 @@ failure can surface during the copy when Core finalizes the stream.
   result. Only the native operation can confirm a conditional write or safe
   removal at the point of change.
 - **Bytes and resources.** Ordinary reads stream the native body. Drivers own
-  native buffering, connections and temporary upload state. The host decides
-  deployment budgets and how long to wait for shutdown.
+  native buffering, connections and temporary upload state. The host owns
+  listener lifetime, deployment budgets and shutdown deadlines. Close a stream
+  or protocol session before releasing the mount it uses.
 
 ## Optional components
 
@@ -66,3 +68,6 @@ failure can surface during the copy when Core finalizes the stream.
 - [Pool](../drivers/pool/README.md) is a Driver. It serves one tree while owning
   shard placement, publication, degraded reads and repair. Its private members
   stay outside the visible mount namespace.
+
+For local builds, test fixtures and module releases, start with the
+[contribution guide](../CONTRIBUTING.md).
