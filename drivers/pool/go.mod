@@ -4,7 +4,7 @@ go 1.24.0
 
 require (
 	github.com/klauspost/reedsolomon v1.13.3
-	github.com/nostalume/mountweave v0.4.0
+	github.com/nostalume/mountweave v0.6.0
 	go.etcd.io/bbolt v1.4.3
 )
 
