@@ -12,7 +12,10 @@ import (
 )
 
 func TestStageJournalRecovery(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp(t.TempDir(), "journal-")
+	if err != nil {
+		t.Fatal(err)
+	}
 	held := make(map[string]bool)
 	lock := func(ctx context.Context, name string, wait bool) (func() error, error) {
 		if err := ctx.Err(); err != nil {
@@ -119,7 +122,10 @@ func TestStageJournalRecovery(t *testing.T) {
 		t.Fatalf("interrupted write-ahead record: pending=%d, error=%v", pending, err)
 	}
 
-	dir = t.TempDir()
+	dir, err = os.MkdirTemp(t.TempDir(), "journal-")
+	if err != nil {
+		t.Fatal(err)
+	}
 	journal, err = OpenStageJournal(dir, lock)
 	if err != nil {
 		t.Fatal(err)

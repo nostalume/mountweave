@@ -17,7 +17,10 @@ import (
 
 func TestWebsiteStagingRecovery(t *testing.T) {
 	ctx := t.Context()
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp(t.TempDir(), "journal-")
+	if err != nil {
+		t.Fatal(err)
+	}
 	const scope = "owner\x00drive"
 	size := int64(0)
 	var mu sync.Mutex
