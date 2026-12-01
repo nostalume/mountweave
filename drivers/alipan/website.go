@@ -171,9 +171,10 @@ func (w Website) Account(ctx context.Context) (WebsiteAccount, error) {
 type websiteDriver struct{ core.Driver }
 
 // Open binds the selected resource-drive directory. On success the Driver owns
-// the session lease. On failure the caller must release the session.
-func (a WebsiteAccount) Open(ctx context.Context, rootID, rootPath string, client *http.Client, release func() error) (core.Driver, string, error) {
-	d, root, err := a.open(ctx, rootID, rootPath, client, release)
+// the session lease. On failure the caller must release the session. Protected
+// IDs are directories reserved by the host in this account and resource drive.
+func (a WebsiteAccount) Open(ctx context.Context, rootID, rootPath string, client *http.Client, release func() error, protectedIDs ...string) (core.Driver, string, error) {
+	d, root, err := a.open(ctx, rootID, rootPath, client, release, protectedIDs...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -191,18 +192,18 @@ func (a WebsiteAccount) CheckBinding(accountID, driveID string) error {
 // OpenBound reopens a saved directory with its account and resource-drive
 // identity. A nil write configuration selects read-only access. The caller
 // retains release on failure.
-func (a WebsiteAccount) OpenBound(ctx context.Context, accountID, driveID, rootID string, write *WebsiteWriteOptions, client *http.Client, release func() error) (core.Driver, error) {
+func (a WebsiteAccount) OpenBound(ctx context.Context, accountID, driveID, rootID string, write *WebsiteWriteOptions, client *http.Client, release func() error, protectedIDs ...string) (core.Driver, error) {
 	if err := a.CheckBinding(accountID, driveID); err != nil {
 		return nil, err
 	}
 	if write != nil {
-		return a.OpenWritable(ctx, rootID, *write, client, release)
+		return a.OpenWritable(ctx, rootID, *write, client, release, protectedIDs...)
 	}
-	d, _, err := a.Open(ctx, rootID, "", client, release)
+	d, _, err := a.Open(ctx, rootID, "", client, release, protectedIDs...)
 	return d, err
 }
 
-func (a WebsiteAccount) open(ctx context.Context, rootID, rootPath string, client *http.Client, release func() error) (*Driver, string, error) {
+func (a WebsiteAccount) open(ctx context.Context, rootID, rootPath string, client *http.Client, release func() error, protectedIDs ...string) (*Driver, string, error) {
 	if a.website.Call == nil || a.ID == "" || a.ResourceDrive == "" || (rootID == "") == (rootPath == "") {
 		return nil, "", core.Fail(core.InvalidRequest, nil)
 	}
@@ -217,6 +218,18 @@ func (a WebsiteAccount) open(ctx context.Context, rootID, rootPath string, clien
 		client:  isolatedClient(client),
 		website: &a.website,
 	}
+	if len(protectedIDs) != 0 {
+		d.protected = make(map[string]struct{}, len(protectedIDs))
+		for _, id := range protectedIDs {
+			switch id {
+			case "root":
+				return nil, "", core.Fail(core.InvalidRequest, errors.New("Aliyun Drive staging cannot be the resource drive root"))
+			case "":
+			default:
+				d.protected[id] = struct{}{}
+			}
+		}
+	}
 	switch {
 	case rootPath != "":
 		root, err := d.resolveFolder(ctx, rootPath)
@@ -224,6 +237,10 @@ func (a WebsiteAccount) open(ctx context.Context, rootID, rootPath string, clien
 			return nil, "", err
 		}
 		rootID = root.ID
+	case rootID != "root" && len(d.protected) != 0:
+		if err := d.checkVisibleRoot(ctx, rootID); err != nil {
+			return nil, "", err
+		}
 	case rootID != "root":
 		if err := a.checkRootIdentity(ctx, rootID); err != nil {
 			return nil, "", err

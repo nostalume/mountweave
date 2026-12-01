@@ -11,6 +11,13 @@ import (
 	core "github.com/nostalume/mountweave"
 )
 
+func (d *Driver) PublicationCapabilities(namespace core.Namespace) core.PublicationCapabilities {
+	if namespace != core.TreeNamespace || d.staging == nil || !directoryScopesSupported {
+		return core.PublicationCapabilities{Known: true}
+	}
+	return d.publication
+}
+
 // Publish streams into private storage and publishes one complete file at a
 // captured parent. Concurrent calls have no version or cross-call order promise.
 func (d *Driver) Publish(ctx context.Context, relAddress core.NativeAddress, input io.Reader, length *int64, options core.PublicationOptions) (change core.Change, err error) {

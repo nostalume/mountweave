@@ -32,7 +32,7 @@ func (d *Driver) RemoveSubtree(ctx context.Context, pAddress core.NativeAddress,
 
 func (d *Driver) removeEntry(ctx context.Context, id, openRoute string) (core.Change, error) {
 	if d.website != nil {
-		return d.websiteTrash(ctx, id)
+		return d.websiteTrash(ctx, context.WithoutCancel(ctx), id)
 	}
 	var out struct {
 		Drive string `json:"drive_id"`

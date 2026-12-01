@@ -471,6 +471,9 @@ func TestCompletePublication(t *testing.T) {
 	if err := c.BindAlias(ctx, "/alias", m, "/"); err != nil {
 		t.Fatal(err)
 	}
+	if got, err := c.PublicationCapabilities(ctx, "creator", core.Path("/alias/new")); err != nil || got != (core.PublicationCapabilities{Known: true, Create: true, Replace: true, ObserveTarget: true}) {
+		t.Fatalf("declared publication of the staged local mount: %+v %v", got, err)
+	}
 	replace := core.WriteOptions{Policy: core.Publish()}
 	cases := []struct {
 		name, data string

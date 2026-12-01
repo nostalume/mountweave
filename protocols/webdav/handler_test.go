@@ -102,10 +102,19 @@ func TestBasicFileWorkflow(t *testing.T) {
 	}
 	t.Run("create-only publication", func(t *testing.T) {
 		createOpts := opts
-		createOpts.CreateOnly = true
+		createOpts.CreateOnly, createOpts.RequireLength = true, true
 		create, err := webdav.New(c, createOpts)
 		if err != nil {
 			t.Fatal(err)
+		}
+		exclusive := func(req *http.Request, want int) {
+			t.Helper()
+			req.Header.Set("X-Actor", "creator")
+			res := httptest.NewRecorder()
+			create.ServeHTTP(res, req)
+			if res.Code != want {
+				t.Fatalf("%s %s: status %d, want %d: %s", req.Method, req.URL.Path, res.Code, want, res.Body)
+			}
 		}
 		for _, tc := range []struct {
 			body, condition string
@@ -117,17 +126,30 @@ func TestBasicFileWorkflow(t *testing.T) {
 			{"first", "*", 412},
 		} {
 			req := httptest.NewRequest("PUT", "/dav/create-only", strings.NewReader(tc.body))
-			req.Header.Set("X-Actor", "creator")
 			if tc.condition != "" {
 				req.Header.Set("If-None-Match", tc.condition)
 			}
-			res := httptest.NewRecorder()
-			create.ServeHTTP(res, req)
-			if res.Code != tc.status {
-				t.Fatalf("PUT: status %d, want %d: %s", res.Code, tc.status, res.Body)
-			}
+			exclusive(req, tc.status)
 		}
-		request("DELETE", "/dav/create-only", "", nil, 204)
+		exclusive(httptest.NewRequest("PUT", "/dav/unknown-length", iotest.ErrReader(io.ErrUnexpectedEOF)), 411)
+		request("MKCOL", "/dav/create-tree", "", nil, 201)
+		request("PUT", "/dav/create-tree/item", "child", nil, 201)
+		for _, method := range []string{"COPY", "MOVE"} {
+			req := httptest.NewRequest(method, "/dav/create-tree", nil)
+			req.Header.Set("Destination", "/dav/create-only")
+			exclusive(req, 403)
+		}
+		if got := request("GET", "/dav/create-only", "", nil, 200); string(got) != "first" {
+			t.Fatalf("blocked overwrite changed the target: %q", got)
+		}
+		req := httptest.NewRequest("COPY", "/dav/create-tree", nil)
+		req.Header.Set("Destination", "/dav/new-tree")
+		req.Header.Set("Overwrite", "F")
+		exclusive(req, 201)
+		if got := request("GET", "/dav/new-tree/item", "", nil, 200); string(got) != "child" {
+			t.Fatalf("exclusive recursive copy lost its file: %q", got)
+		}
+		exclusive(httptest.NewRequest("DELETE", "/dav/create-only", nil), 204)
 	})
 	request("OPTIONS", "/dav/", "", nil, 204)
 	request("MKCOL", "/dav/folder/", "", nil, 201)
@@ -339,6 +361,36 @@ func TestBasicFileWorkflow(t *testing.T) {
 			t.Fatal("protected source changed", err)
 		}
 	})
+}
+
+func TestNegotiateWrite(t *testing.T) {
+	no, yes := false, true
+	known := core.PublicationCapabilities{Known: true}
+	exclusive := core.PublicationCapabilities{Known: true, Create: true, ObserveTarget: true}
+	full := exclusive
+	full.Replace = true
+	for _, tc := range []struct {
+		name   string
+		cap    core.PublicationCapabilities
+		policy *bool
+		want   bool
+		code   core.Code
+	}{
+		{name: "legacy", policy: &yes, want: true},
+		{name: "read only", cap: known, code: core.UnsupportedOperation},
+		{name: "automatic exclusive", cap: exclusive, want: true},
+		{name: "replacement rejected", cap: exclusive, policy: &no, code: core.UnsupportedOperation},
+		{name: "automatic full", cap: full},
+		{name: "explicit exclusive", cap: full, policy: &yes, want: true},
+		{name: "without observation", cap: core.PublicationCapabilities{Known: true, Create: true}, code: core.UnsupportedOperation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			only, err := webdav.NegotiateWrite(tc.cap, tc.policy)
+			if only != tc.want || (err == nil) != (tc.code == "") || err != nil && core.CodeOf(err) != tc.code {
+				t.Fatalf("negotiated create-only %v and error %v", only, err)
+			}
+		})
+	}
 }
 
 type cancelInput struct {

@@ -148,10 +148,19 @@ recycling by native ID. Native relocation is exclusive. Folder relocation,
 directory removal, and conditional move or removal remain unavailable.
 
 The driver requires a separate staging folder on the same resource drive and a
-bounded upload buffer. `Core.Write` and the `core.Publish(core.IfAbsent())` policy
-upload to a unique staging name before claiming the final name with the website's
+bounded upload buffer. `PrepareStaging` verifies a saved folder ID or creates a
+new direct child of the resource drive. A whole-drive writer uses a direct
+child as its stage. Pass the protected ID when opening another view of that
+drive to hide it there as well. `Core.Write` with `core.Publish(core.IfAbsent())`
+uploads to a unique staging name before claiming the final name with the website's
 v2 move. An uncertain move is checked by file ID. A staging object is kept if
 its move may still complete.
+
+Hosts can supply `WebsiteRecoveryOptions` with a private local directory and
+an exclusive per-attempt lock. Writable open checks older journal records and
+recycles only confirmed abandoned staging files. A possibly committed move is
+kept until its placement is confirmed by native ID. The report callback tells
+the host when records need more evidence.
 
 ## Rotating credentials
 

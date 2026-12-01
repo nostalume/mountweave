@@ -160,6 +160,23 @@ func TestWebsiteRead(t *testing.T) {
 		t.Fatalf("unexpected website mount: %v, %v", d, err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
+	host, err := core.New(core.Options{Authorize: func(context.Context, core.Principal, core.Action, core.Address) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close(ctx)
+	if _, err = host.Install("/quark", d); err != nil {
+		t.Fatal(err)
+	}
+	target := core.Path("/quark/new.txt")
+	if got, err := host.PublicationCapabilities(ctx, "fixture", target); err != nil || got != (core.PublicationCapabilities{Known: true}) {
+		t.Fatalf("unexpected website publication capability: %+v, %v", got, err)
+	}
+	input := strings.NewReader("new")
+	change, err := host.Write(ctx, "fixture", target, input, nil, core.WriteOptions{Policy: core.Publish(core.IfAbsent())})
+	if change.Effect != core.Unchanged || core.CodeOf(err) != core.UnsupportedOperation || input.Len() != 3 {
+		t.Fatalf("unverified publication had effects: %+v, %v, bytes remaining=%d", change, err, input.Len())
+	}
 	address := core.NativePath("/original.txt")
 	opts := core.OpenOptions{Range: &core.Range{Start: 1, End: 4}}
 	opened, err := d.Open(ctx, address, opts)

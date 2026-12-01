@@ -512,13 +512,12 @@ func TestMutationAuthRejectionRefreshesWithoutReplay(t *testing.T) {
 func TestWebsiteFileChanges(t *testing.T) {
 	ctx := context.Background()
 	entries := map[string]*idEntry{
-		"scope":   {id: "scope", parent: "root", name: "scope", kind: "folder"},
-		"staging": {id: "staging", parent: "root", name: "staging", kind: "folder"},
-		"folder":  {id: "folder", parent: "scope", name: "folder", kind: "folder"},
-		"file":    {id: "file", parent: "scope", name: "old", kind: "file", size: 4},
-		"peer":    {id: "peer", parent: "folder", name: "peer", kind: "file"},
+		"scope":  {id: "scope", parent: "root", name: "scope", kind: "folder"},
+		"folder": {id: "folder", parent: "scope", name: "folder", kind: "folder"},
+		"file":   {id: "file", parent: "scope", name: "old", kind: "file", size: 4},
+		"peer":   {id: "peer", parent: "folder", name: "peer", kind: "file"},
 	}
-	var moves, trashes, absentReads int
+	var moves, trashes, absentReads, stagingCreates int
 	web := driver.Website{
 		Release: func() error { return nil },
 		Call: func(_ context.Context, _ string, raw json.RawMessage) (json.RawMessage, error) {
@@ -543,13 +542,27 @@ func TestWebsiteFileChanges(t *testing.T) {
 				value = entry.metadata()
 			case "page":
 				page := []any{}
+				if in["parent_file_id"] == "root" && in["marker"] == "" && entries["staging"] != nil {
+					value = map[string]any{"items": []any{entries["staging"].metadata()}, "next_marker": "visible"}
+					break
+				}
 				for _, e := range entries {
-					if e.parent == in["parent_file_id"] {
+					if e.parent == in["parent_file_id"] && e.id != "staging" {
 						page = append(page, e.metadata())
 					}
 				}
 				value = map[string]any{"items": page}
 			case "create":
+				if in["type"] == "folder" {
+					if in["drive_id"] != "drive" || in["parent_file_id"] != "root" || in["check_name_mode"] != "refuse" {
+						t.Fatalf("invalid staging folder request: %v", in)
+					}
+					stagingCreates++
+					e := &idEntry{id: "staging", parent: "root", name: in["name"].(string), kind: "folder"}
+					entries[e.id] = e
+					value = e.metadata()
+					break
+				}
 				e := &idEntry{id: "new-id", parent: "staging", name: in["name"].(string), kind: "file"}
 				entries[e.id] = e
 				out := e.metadata()
@@ -595,12 +608,59 @@ func TestWebsiteFileChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := account.OpenWritable(ctx, "scope", driver.WebsiteWriteOptions{StagingRootID: "staging", PartSize: 3, MaxBufferedBytes: 3}, nil, nil)
+	staging, err := account.PrepareStaging(ctx, "")
+	if err != nil || staging != "staging" {
+		t.Fatalf("prepare staging: %q %v", staging, err)
+	}
+	if reused, err := account.PrepareStaging(ctx, staging); err != nil || reused != staging || stagingCreates != 1 {
+		t.Fatalf("reuse staging: %q %v (%d creations)", reused, err, stagingCreates)
+	}
+	entries["private"] = &idEntry{id: "private", parent: staging, name: "private", kind: "folder"}
+	if _, err := account.OpenBound(ctx, "owner", "drive", "private", nil, nil, nil, staging); core.CodeOf(err) != core.NotFound {
+		t.Fatalf("direct binding inside staging: %v", err)
+	}
+	d, err := account.OpenWritable(ctx, "root", driver.WebsiteWriteOptions{StagingRootID: staging, PartSize: 3, MaxBufferedBytes: 3}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := testCore(t)
-	if _, err := c.Install("/cloud", d); err != nil {
+	m, err := c.Install("/drive", d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.PublicationCapabilities(ctx, "writer", core.Path("/drive")); err != nil ||
+		got != (core.PublicationCapabilities{Known: true, Create: true, RequiresLength: true, ObserveTarget: true}) {
+		t.Fatalf("whole-drive publication: %+v %v", got, err)
+	}
+	stagePath := "/" + entries[staging].name
+	for _, root := range []string{"/drive", "/read"} {
+		if root == "/read" {
+			read, err := account.OpenBound(ctx, "owner", "drive", "root", nil, nil, nil, staging)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Install(root, read); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := c.Stat(ctx, "writer", core.Path(root+stagePath+"/private")); core.CodeOf(err) != core.NotFound {
+			t.Fatalf("staging exposed through %q: %v", root, err)
+		}
+	}
+	if change, err := c.Remove(ctx, "writer", core.Path("/drive"+stagePath)); change.Effect != core.Unchanged || core.CodeOf(err) != core.NotFound {
+		t.Fatalf("staging removal: %+v %v", change, err)
+	}
+	// A hidden first page must not terminate traversal, including a renamed
+	// stage whose display name happens to match an ordinary entry.
+	entries[staging].name = "scope"
+	page, err := c.List(ctx, "writer", core.ListRequest{Query: core.Children(core.Path("/drive")), Limit: 10, CursorTTL: time.Minute})
+	if err == nil && len(page.Items) == 0 && page.NextCursor != nil {
+		page, err = c.List(ctx, "writer", core.ListRequest{Query: core.Children(core.Path("/drive")), Cursor: *page.NextCursor})
+	}
+	if err != nil || len(page.Items) != 1 || page.Items[0].Name != "scope" || page.NextCursor != nil {
+		t.Fatalf("visible drive entries: %+v %v", page, err)
+	}
+	if err := c.BindAlias(ctx, "/cloud", m, "/scope"); err != nil {
 		t.Fatal(err)
 	}
 	checkMove := func(from, to string, effect core.Effect, code core.Code) {

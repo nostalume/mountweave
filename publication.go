@@ -2,9 +2,50 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 )
+
+// PublicationCapabilities describes complete file publication by one bound
+// driver. Direct creation and other mutations have separate contracts.
+// Create supports IfAbsent; Replace supports an unconditional publication.
+// ObserveTarget promises a presence observation for the declared policies.
+type PublicationCapabilities struct {
+	Known          bool
+	Create         bool
+	Replace        bool
+	RequiresLength bool
+	ObserveTarget  bool
+}
+
+// PublicationCapabilityProvider optionally describes the prepared driver in
+// a namespace it serves. The declaration is stable until retirement and is
+// independent of caller permissions, file conflicts, and target conditions.
+type PublicationCapabilityProvider interface {
+	PublicationCapabilities(Namespace) PublicationCapabilities
+}
+
+// PublicationCapabilities reports the installed generation for a stat-admitted
+// address without reading the target or granting permission to write it.
+func (c *Core) PublicationCapabilities(ctx context.Context, p Principal, target Address) (PublicationCapabilities, error) {
+	u, _, err := c.admit(ctx, p, StatAction, target)
+	if err != nil {
+		return PublicationCapabilities{}, err
+	}
+	if u == nil {
+		return PublicationCapabilities{Known: true}, nil
+	}
+	defer u.release()
+	d := u.mount.driver
+	if _, ok := d.(FilePublisher); !ok {
+		return PublicationCapabilities{Known: true}, nil
+	}
+	if provider, ok := d.(PublicationCapabilityProvider); ok {
+		return provider.PublicationCapabilities(u.namespace), u.ctx.Err()
+	}
+	return PublicationCapabilities{}, nil
+}
 
 // WritePolicy distinguishes direct exclusive creation from complete publication.
 // The zero value retains streaming creation, which may leave partial new content.

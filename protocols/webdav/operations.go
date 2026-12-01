@@ -94,6 +94,10 @@ func (h *Handler) manage(w http.ResponseWriter, r *http.Request, p core.Principa
 		fail(w, 400, "invalid-overwrite")
 		return
 	}
+	if h.options.CreateOnly && overwrite != "F" {
+		fail(w, http.StatusForbidden, "overwrite-disabled")
+		return
+	}
 	existing := core.Replace
 	if overwrite == "F" {
 		existing = core.CreateNew
@@ -105,8 +109,12 @@ func (h *Handler) manage(w http.ResponseWriter, r *http.Request, p core.Principa
 		} else if depth == "1" {
 			selection = core.TreeDepth("1")
 		}
+		policy := core.Publish()
+		if h.options.CreateOnly {
+			policy = core.Publish(core.IfAbsent())
+		}
 		result, err := h.files.CopyTree(r.Context(), p, source, target, h.options.Tree, core.DirectoryCopyOptions{
-			Existing: existing, Depth: selection, Source: core.ReadSelection{When: conditions.When}, WriteOptions: core.WriteOptions{Policy: core.Publish()},
+			Existing: existing, Depth: selection, Source: core.ReadSelection{When: conditions.When}, WriteOptions: core.WriteOptions{Policy: policy},
 		})
 		h.treeResponse(w, r, source, target, result, err, overwrite == "F")
 		return

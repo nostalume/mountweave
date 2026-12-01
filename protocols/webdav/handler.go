@@ -44,8 +44,29 @@ type Options struct {
 	// Tree bounds each COPY/MOVE/DELETE discovery plan. Both MaxEntries and
 	// MaxPlanBytes must be positive; Concurrency defaults to serial execution.
 	Tree core.TreeOptions
-	// CreateOnly restricts PUT to new files or a byte-equivalent unconditional retry.
+	// CreateOnly allows new files and byte-equivalent PUT retries. COPY and MOVE
+	// require Overwrite:F in this mode.
 	CreateOnly bool
+	// RequireLength rejects PUT without a known body length.
+	RequireLength bool
+}
+
+// NegotiateWrite checks the selected PUT policy against a mounted source.
+// A nil selection chooses the strongest declared mode. Undeclared sources
+// retain the legacy default and are checked by Core when a request executes.
+func NegotiateWrite(cap core.PublicationCapabilities, createOnly *bool) (bool, error) {
+	if !cap.Known {
+		return createOnly != nil && *createOnly, nil
+	}
+	if cap.ObserveTarget {
+		if cap.Replace && (createOnly == nil || !*createOnly) {
+			return false, nil
+		}
+		if cap.Create && (createOnly == nil || *createOnly) {
+			return true, nil
+		}
+	}
+	return false, core.Fail(core.UnsupportedOperation, errors.New("mount cannot publish files in the requested WebDAV write mode"))
 }
 
 type Handler struct {
@@ -178,6 +199,10 @@ func (h *Handler) put(w http.ResponseWriter, r *http.Request, p core.Principal, 
 	}
 	if encoding := r.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
 		fail(w, 415, "unsupported-encoding")
+		return
+	}
+	if h.options.RequireLength && r.ContentLength < 0 {
+		fail(w, http.StatusLengthRequired, "content-length-required")
 		return
 	}
 	var length *int64

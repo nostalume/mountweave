@@ -385,6 +385,12 @@ func installFake(t *testing.T, c *core.Core, d *fakeDriver) *core.Mount {
 	}
 	return m
 }
+
+type legacyPublisher struct {
+	core.Driver
+	core.FilePublisher
+}
+
 func TestAuthorizationBeforeDriverAndMountIdentity(t *testing.T) {
 	c := newCore(t, core.Options{})
 	defer closeCore(t, c)
@@ -392,6 +398,12 @@ func TestAuthorizationBeforeDriverAndMountIdentity(t *testing.T) {
 	m := installFake(t, c, d)
 	_, err := c.Open(context.Background(), "bob", core.Path("/files/a"), core.OpenOptions{})
 	code(t, err, core.PermissionDenied)
+	target := core.Path("/files/uncreated")
+	_, err = c.PublicationCapabilities(context.Background(), "bob", target)
+	code(t, err, core.PermissionDenied)
+	if got, err := c.PublicationCapabilities(context.Background(), "alice", target); err != nil || got != (core.PublicationCapabilities{Known: true}) {
+		t.Fatalf("driver without publication: %+v %v", got, err)
+	}
 	if d.calls.Load() != 0 {
 		t.Fatal("I/O before authorization")
 	}
@@ -422,9 +434,14 @@ func TestAuthorizationBeforeDriverAndMountIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacement := &fakeDriver{}
-	installFake(t, c, replacement)
+	if _, err := c.Install("/files", legacyPublisher{Driver: replacement}); err != nil {
+		t.Fatal(err)
+	}
 	if err = m.Retire(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := c.PublicationCapabilities(context.Background(), "alice", target); err != nil || got.Known || replacement.calls.Load() != 0 {
+		t.Fatalf("undeclared publication on replacement: %+v %v", got, err)
 	}
 	o, err := c.Open(context.Background(), "alice", core.Path("/files/a"), core.OpenOptions{})
 	if err != nil {

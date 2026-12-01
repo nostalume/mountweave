@@ -36,6 +36,7 @@ type Driver struct {
 	failedStages  []*stagedFile
 	commits       chan struct{}
 	names         nameLocks
+	publication   core.PublicationCapabilities
 }
 
 func New(directory string, options ...Options) (_ *Driver, err error) {
@@ -87,6 +88,19 @@ func New(directory string, options ...Options) (_ *Driver, err error) {
 	d.stagingParent, err = d.staging.OpenFile(".", readFlags(), 0)
 	if err != nil {
 		return nil, err
+	}
+	if directoryScopesSupported {
+		servedRoot, openErr := d.openDirectory(context.Background(), "/")
+		if core.CodeOf(openErr) == core.UnsupportedOperation {
+			d.publication.Known = true
+		} else if openErr == nil {
+			if sameFilesystem(d.stagingParent, servedRoot) == nil {
+				d.publication = core.PublicationCapabilities{Known: true, Create: true, Replace: true, ObserveTarget: true}
+			}
+			if err = d.closeFile(servedRoot); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return d, nil
 }

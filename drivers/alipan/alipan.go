@@ -97,6 +97,7 @@ type Driver struct {
 	closeErr     error
 	buffer       *upload.Budget
 	website      *Website
+	protected    map[string]struct{}
 }
 
 // New constructs a prepared root without network I/O. Only success transfers
@@ -287,9 +288,13 @@ func (d *Driver) page(ctx context.Context, parent, marker string, n int) ([]nati
 	if out.Items == nil || (out.Next != "" && out.Next == marker) {
 		return nil, "", core.Fail(core.InvalidUpstreamResponse, nil)
 	}
+	items := (*out.Items)[:0]
 	for _, f := range *out.Items {
 		if f.ID == "" || f.Drive != d.opts.DriveID || f.Parent != parent {
 			return nil, "", core.Fail(core.InvalidUpstreamResponse, nil)
+		}
+		if _, hidden := d.protected[f.ID]; hidden {
+			continue
 		}
 		if !core.ValidName(f.Name) {
 			return nil, "", core.Fail(core.UnrepresentableName, nil)
@@ -297,8 +302,9 @@ func (d *Driver) page(ctx context.Context, parent, marker string, n int) ([]nati
 		if (f.Type != "folder" && f.Type != "file") || (f.Type == "file" && f.Size != nil && *f.Size < 0) {
 			return nil, "", core.Fail(core.InvalidUpstreamResponse, nil)
 		}
+		items = append(items, f)
 	}
-	return *out.Items, out.Next, nil
+	return items, out.Next, nil
 }
 
 // A failed native page cannot advertise enumeration EOF. Keep its classification,
