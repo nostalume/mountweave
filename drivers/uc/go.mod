@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/chromedp/cdproto v0.157.8
 	github.com/chromedp/chromedp v0.20.0
-	github.com/nostalume/mountweave v0.6.0
+	github.com/nostalume/mountweave v0.8.0
 	github.com/nostalume/mountweave/browser v0.2.2
 )
 
