@@ -265,7 +265,7 @@ func (s *Share) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterato
 }
 
 func (s *Share) Open(ctx context.Context, address core.NativeAddress, o core.OpenOptions) (core.Opened, error) {
-	if err := checkOpen(o); err != nil {
+	if err := httpcontent.ValidateUnconditionalStream(o); err != nil {
 		return core.Opened{}, err
 	}
 	file, chain, err := s.resolve(ctx, address)

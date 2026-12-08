@@ -3,6 +3,7 @@ package uc
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
@@ -54,6 +55,24 @@ func TestWebsiteRecycleByID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("retry rejected page", func(t *testing.T) {
+		list, err := d.Enumerate(ctx, core.NativeChildren(core.NativePath("/")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer list.Close()
+		name := items[1].Name
+		items[1].Name = "invalid/name"
+		_, err = list.Next(ctx, len(items))
+		items[1].Name = name
+		if core.CodeOf(err) != core.UnrepresentableName {
+			t.Fatal(err)
+		}
+		page, err := list.Next(ctx, len(items))
+		if err != io.EOF || len(page) != len(items) || page[1].Name != name {
+			t.Fatal(page, err)
+		}
+	})
 	c, err := core.New(core.Options{Authorize: func(context.Context, core.Principal, core.Action, core.Address) error { return nil }})
 	if err != nil {
 		t.Fatal(err)

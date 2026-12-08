@@ -110,13 +110,7 @@ func (r result) check() error {
 }
 
 func (d *Driver) check(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
-	}
-	return nil
+	return httpcontent.CheckActive(ctx, &d.closed)
 }
 
 func (d *Driver) token(ctx context.Context) (string, error) {

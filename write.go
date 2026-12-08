@@ -18,6 +18,7 @@ type WriteOptions struct {
 	Policy        WritePolicy        `json:"policy"`
 	ObserveTarget bool               `json:"observe_target,omitempty"`
 	Continuation  *WriteContinuation `json:"-"`
+	KeyConstraint *KeyConstraint     `json:"-"`
 }
 
 // FilePublisher is optional. Publish validates complete input before changing
@@ -88,6 +89,13 @@ func (c *Core) writeUse(u *use, input io.Reader, length *int64, write WriteOptio
 	defer u.release()
 	length = copyPointer(length)
 	rel := u.native()
+	guard, err := u.nativeKeyConstraint(write.KeyConstraint)
+	if err != nil {
+		return Change{Effect: Unchanged}, err
+	}
+	if guard != nil && (!write.Policy.Complete() || write.Continuation != nil) {
+		return Change{Effect: Unchanged}, Fail(InvalidRequest, nil)
+	}
 	if write.Continuation != nil {
 		writer, ok := u.mount.driver.(ContinuableWriter)
 		if !ok {
@@ -121,7 +129,9 @@ func (c *Core) writeUse(u *use, input io.Reader, length *int64, write WriteOptio
 		if err = u.ctx.Err(); err != nil {
 			return Change{Effect: Unchanged}, err
 		}
-		result, err := publisher.Publish(u.ctx, rel, input, length, PublicationOptions{When: write.Policy.When(), ObserveTarget: write.ObserveTarget})
+		result, err := publisher.Publish(u.ctx, rel, input, length, PublicationOptions{
+			When: write.Policy.When(), ObserveTarget: write.ObserveTarget, KeyConstraint: guard,
+		})
 		return c.finishPublication(u, result, err, write.Policy.When(), write.ObserveTarget)
 	}
 	creator, ok := u.mount.driver.(FileCreator)

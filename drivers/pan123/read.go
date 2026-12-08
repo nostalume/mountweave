@@ -38,13 +38,7 @@ func newReader(client *http.Client, maxResolvePages int) *reader {
 }
 
 func (d *reader) active(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
-	}
-	return nil
+	return httpcontent.CheckActive(ctx, &d.closed)
 }
 
 func (d *reader) check(ctx context.Context, p core.NativeAddress) error {
@@ -274,11 +268,9 @@ func (i *iterator) Next(ctx context.Context, n int) (items []core.Metadata, err 
 	if i.failed != nil {
 		return nil, i.failed
 	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(i.life, cancel)
+	call, scope := childscan.PageContext(ctx, i.life)
 	defer func() {
-		stop()
-		cancel()
+		scope.End()
 		if cause := ctx.Err(); cause != nil {
 			if err == io.EOF {
 				err = nil

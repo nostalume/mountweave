@@ -215,18 +215,8 @@ func nextMarker(raw json.RawMessage) (string, error) {
 	return "", core.Fail(core.InvalidUpstreamResponse, errors.New("invalid SMH directory marker"))
 }
 
-func checkOpen(o core.OpenOptions) error {
-	if err := o.Validate(); err != nil {
-		return err
-	}
-	if o.Mode != core.StreamRead || o.NoFollow || o.Selection.Version != "" || !o.Selection.When.Empty() {
-		return core.Fail(core.UnsupportedOperation, nil)
-	}
-	return nil
-}
-
 func (d *Driver) Open(ctx context.Context, address core.NativeAddress, o core.OpenOptions) (core.Opened, error) {
-	if err := checkOpen(o); err != nil {
+	if err := httpcontent.ValidateUnconditionalStream(o); err != nil {
 		return core.Opened{}, err
 	}
 	path, err := d.path(address)

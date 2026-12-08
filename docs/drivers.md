@@ -34,7 +34,7 @@ also requires safe source deletion.
 | [Azure Blob](../drivers/azureblob/README.md) | Exact keys, versions, native read conditions and start/end ranges | Create and Publish for block blobs with a write budget, plus conditional removal of the current key |
 | [Bunny Storage](../drivers/bunny/README.md) | REST storage zone directory and actual ranges | Subtree |
 | [UPYUN USS](../drivers/upyun/README.md) | Service directory and actual ranges | Mkdir and synchronous Remove |
-| [Pool](../drivers/pool/README.md) | Logical filesystem across members, pinned reads and bound directory scopes | Create, Publish, Mkdir, Remove and Move, with pool generation conditions |
+| [Pool](../drivers/pool/README.md) | Logical objects across members, prefix listing, verified ranges and pinned reads | Create, Publish and Remove with generation conditions |
 
 ### Chinese cloud drives
 

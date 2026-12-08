@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"slices"
 
 	core "github.com/nostalume/mountweave"
 	bolt "go.etcd.io/bbolt"
@@ -34,6 +35,7 @@ type stripeWork struct {
 	ID     string
 	Index  int64
 	Stripe stripeRecord
+	Live   bool
 }
 
 // nextStripe uses a short transaction and a runtime cursor, not a whole-pool plan.
@@ -51,6 +53,7 @@ func (d *Driver) nextStripe(cursor *scanCursor, garbage bool) (work stripeWork, 
 			return nil
 		}
 		work.ID = string(id)
+		work.Live = tx.Bucket(refsKey).Get(id) != nil
 		b := tx.Bucket(uploadsKey).Bucket(id)
 		if b == nil {
 			return core.Fail(core.InvalidUpstreamResponse, nil)
@@ -68,6 +71,9 @@ func (d *Driver) nextStripe(cursor *scanCursor, garbage bool) (work stripeWork, 
 			if err := decode(v, &work.Stripe); err != nil {
 				return err
 			}
+			if !d.layout.validWidth(work.Stripe) {
+				return core.Fail(core.InvalidUpstreamResponse, errors.New("invalid shard width"))
+			}
 			*cursor = scanCursor{ID: work.ID, Index: work.Index + 1}
 		} else {
 			work.Index = -1
@@ -77,6 +83,14 @@ func (d *Driver) nextStripe(cursor *scanCursor, garbage bool) (work stripeWork, 
 		return nil
 	})
 	return
+}
+
+func (d *Driver) liveStripe(cursor *scanCursor) (stripeWork, bool, error) {
+	d.state.Lock()
+	defer d.state.Unlock()
+	work, found, err := d.nextStripe(cursor, false)
+	work.Live = work.Live && work.Index >= 0 && d.active[work.ID] == nil
+	return work, found, err
 }
 func (d *Driver) prune(tx *bolt.Tx, id string) error {
 	b := tx.Bucket(uploadsKey).Bucket([]byte(id))
@@ -109,6 +123,13 @@ func (d *Driver) maintenanceStart(ctx context.Context, limit int) (*operation, e
 	if err != nil {
 		return nil, err
 	}
+	d.mu.Lock()
+	err = d.writeErr
+	d.mu.Unlock()
+	if err != nil {
+		o.finish()
+		return nil, err
+	}
 	if !d.maintenance.TryLock() {
 		o.finish()
 		return nil, core.Fail(core.UpstreamThrottled, nil)
@@ -137,6 +158,13 @@ func (d *Driver) collect(o *operation, limit int, cursor *scanCursor) (result Ma
 			break
 		}
 		d.state.Lock()
+		d.mu.Lock()
+		stopped := d.writeErr
+		d.mu.Unlock()
+		if stopped != nil {
+			d.state.Unlock()
+			return result, errors.Join(err, stopped)
+		}
 		work, found, scanErr := d.nextStripe(cursor, true)
 		if scanErr != nil || !found {
 			d.state.Unlock()
@@ -158,16 +186,11 @@ func (d *Driver) collect(o *operation, limit int, cursor *scanCursor) (result Ma
 			}
 			continue
 		}
-		live := false
-		scanErr = d.db.View(func(tx *bolt.Tx) error { live = tx.Bucket(refsKey).Get([]byte(work.ID)) != nil; return nil })
 		d.state.Unlock()
-		if scanErr != nil {
-			err = errors.Join(err, scanErr)
-			break
-		}
 		s := work.Stripe
+		width := int64(d.layout.shardWidth(s))
 		lists := [][]shardRecord{s.Abandoned}
-		if !live {
+		if !work.Live {
 			lists = append(lists, s.Shards)
 		}
 		for _, list := range lists {
@@ -181,17 +204,17 @@ func (d *Driver) collect(o *operation, limit int, cursor *scanCursor) (result Ma
 					break
 				}
 				if r.Effect != core.Applied {
-					resolved, resolveErr := d.resolveUpload(o.ctx, *r)
+					resolved, resolveErr := d.resolveUpload(o.ctx, *r, width)
 					if resolved == core.Applied || resolved == core.Unchanged {
 						r.Effect = resolved
-						if saveErr := d.saveStripe(work.ID, work.Index, s); saveErr != nil {
+						if saveErr := d.saveStripe(work.ID, work.Index, s, nil); saveErr != nil {
 							return result, errors.Join(err, resolveErr, saveErr)
 						}
 					}
 					err = errors.Join(err, resolveErr)
 					if r.Effect == core.Unchanged {
 						result.Changed++
-						result.Bytes += int64(d.layout.ShardBytes)
+						result.Bytes += width
 						continue
 					}
 					if r.Effect != core.Applied {
@@ -205,7 +228,7 @@ func (d *Driver) collect(o *operation, limit int, cursor *scanCursor) (result Ma
 				if change.Effect == core.Applied || (change.Effect == core.Unchanged && core.CodeOf(removeErr) == core.NotFound) {
 					r.Reclaimed = true
 					result.Changed++
-					result.Bytes += int64(d.layout.ShardBytes)
+					result.Bytes += width
 					if core.CodeOf(removeErr) == core.NotFound {
 						removeErr = nil
 					}
@@ -213,7 +236,7 @@ func (d *Driver) collect(o *operation, limit int, cursor *scanCursor) (result Ma
 				err = errors.Join(err, removeErr)
 				// Persist every acknowledged release; a lost delete confirmation is
 				// safe to repeat because confirmed uploads cannot recreate this key.
-				if saveErr := d.saveStripe(work.ID, work.Index, s); saveErr != nil {
+				if saveErr := d.saveStripe(work.ID, work.Index, s, nil); saveErr != nil {
 					return result, errors.Join(err, saveErr)
 				}
 			}
@@ -227,7 +250,7 @@ func (d *Driver) collect(o *operation, limit int, cursor *scanCursor) (result Ma
 		s.Abandoned = kept
 		d.state.Lock()
 		saveErr := d.update(func(tx *bolt.Tx) error {
-			if err := d.putStripe(tx, work.ID, work.Index, s); err != nil {
+			if err := d.putStripe(tx, work.ID, work.Index, s, nil); err != nil {
 				return err
 			}
 			return d.prune(tx, work.ID)
@@ -264,67 +287,45 @@ func (d *Driver) Drain(ctx context.Context, id string, limit int) (result Mainte
 
 func (d *Driver) drain(o *operation, id string, limit int, saved *drainState) (result Maintenance, err error) {
 	var policy uint64
-	d.state.Lock()
-	_, err = d.commitLocked(o.ctx, func(tx *bolt.Tx) error {
-		b := tx.Bucket(membersKey)
-		if b.Get([]byte(id)) == nil {
-			return core.Fail(core.NotFound, nil)
-		}
-		var m memberRecord
-		if err := decode(b.Get([]byte(id)), &m); err != nil {
-			return err
+	_, err = d.publishMember(o.ctx, func(tx *bolt.Tx) (memberRecord, error) {
+		m, err := findMember(tx, id)
+		if err != nil {
+			return m, err
 		}
 		if m.Removed {
-			return core.Fail(core.MountUnavailable, nil)
+			return m, core.Fail(core.MountUnavailable, nil)
 		}
 		if !m.Draining {
 			m.Draining = true
 			m.Policy++
-			if err := b.Put([]byte(id), encode(m)); err != nil {
-				return err
-			}
-			if err := bumpMembership(tx); err != nil {
-				return err
-			}
 		}
 		policy = m.Policy
-		return nil
+		return m, nil
 	})
 	cursor := saved.Cursor
 	if saved.Policy != policy {
 		cursor = scanCursor{}
 	}
-	d.state.Unlock()
 	if err != nil {
 		return result, err
 	}
 	var buffers [][]byte
 	defer func() {
 		if buffers != nil {
-			d.release()
+			d.release(d.layout.ShardBytes)
 		}
 	}()
 	for result.Visited < limit {
 		if err = o.ctx.Err(); err != nil {
 			break
 		}
-		d.state.Lock()
-		work, found, scanErr := d.nextStripe(&cursor, false)
+		work, found, scanErr := d.liveStripe(&cursor)
 		if scanErr != nil || !found {
-			d.state.Unlock()
 			err = scanErr
 			break
 		}
 		result.Visited++
-		active := d.active[work.ID] != nil
-		live := false
-		scanErr = d.db.View(func(tx *bolt.Tx) error { live = tx.Bucket(refsKey).Get([]byte(work.ID)) != nil; return nil })
-		d.state.Unlock()
-		if scanErr != nil {
-			err = scanErr
-			break
-		}
-		if active || !live || work.Index < 0 {
+		if !work.Live {
 			cursor = scanCursor{ID: work.ID + "\x00"}
 			continue
 		}
@@ -339,18 +340,17 @@ func (d *Driver) drain(o *operation, id string, limit int, saved *drainState) (r
 			continue
 		}
 		if buffers == nil {
-			if err = d.reserve(o.ctx); err != nil {
+			if err = d.reserve(o.ctx, d.layout.ShardBytes); err != nil {
 				break
 			}
-			buffers = d.buffers()
+			buffers = d.buffers(d.layout.ShardBytes)
 		}
-		reader := body{op: o}
-		moveErr := reader.fetch(reader.op.ctx, work.Stripe.Shards[slot], buffers[slot])
+		payload := buffers[slot][:d.layout.shardWidth(work.Stripe)]
+		moveErr := d.readShard(o.ctx, work.Stripe.Shards[slot], payload)
 		if moveErr != nil && o.ctx.Err() == nil {
 			var cleanup *cleanupFailure
 			if !errors.As(moveErr, &cleanup) {
-				_, recoverErr := d.loadVerified(o, work.Stripe, buffers, slot)
-				if recoverErr == nil {
+				if _, recoverErr := d.loadVerified(o.ctx, work.Stripe, buffers, slot); recoverErr == nil {
 					moveErr = nil
 				} else {
 					moveErr = errors.Join(moveErr, recoverErr)
@@ -359,11 +359,11 @@ func (d *Driver) drain(o *operation, id string, limit int, saved *drainState) (r
 		}
 		changed := false
 		if moveErr == nil {
-			changed, moveErr = d.placeShard(o, &work, slot, buffers[slot], nil, true)
+			changed, moveErr = d.placeShard(o, &work, slot, payload, nil, true)
 		}
 		if changed {
 			result.Changed++
-			result.Bytes += int64(d.layout.ShardBytes)
+			result.Bytes += int64(len(payload))
 		}
 		if moveErr != nil {
 			err = moveErr
@@ -375,7 +375,11 @@ func (d *Driver) drain(o *operation, id string, limit int, saved *drainState) (r
 	}
 	d.state.Lock()
 	var current memberRecord
-	stateErr := d.db.View(func(tx *bolt.Tx) error { return decode(tx.Bucket(membersKey).Get([]byte(id)), &current) })
+	stateErr := d.db.View(func(tx *bolt.Tx) error {
+		var err error
+		current, err = findMember(tx, id)
+		return err
+	})
 	if stateErr == nil && current.Policy != policy {
 		cursor = scanCursor{}
 		err = errors.Join(err, core.Fail(core.InvalidRequest, errors.New("drain policy changed")))
@@ -396,8 +400,8 @@ func (d *Driver) placeShard(o *operation, work *stripeWork, slot int, payload []
 	used := make(map[string]bool)
 	d.state.Lock()
 	err := d.update(func(tx *bolt.Tx) error {
-		var source memberRecord
-		if err := decode(tx.Bucket(membersKey).Get([]byte(old.Member)), &source); err != nil {
+		source, err := findMember(tx, old.Member)
+		if err != nil {
 			return err
 		}
 		if draining && !source.Draining {
@@ -412,58 +416,55 @@ func (d *Driver) placeShard(o *operation, work *stripeWork, slot int, payload []
 			if i == slot {
 				continue
 			}
-			var m memberRecord
-			if err := decode(tx.Bucket(membersKey).Get([]byte(r.Member)), &m); err != nil {
+			m, err := findMember(tx, r.Member)
+			if err != nil {
 				return err
 			}
 			used[m.FailureDomain] = true
 		}
-		eligible, err := d.candidates(tx)
+		eligible, err := d.candidates(tx, exclude, len(payload))
 		if err != nil {
 			return err
 		}
-		kept := eligible[:0]
-		for _, m := range eligible {
-			if !exclude[m.ID] {
-				kept = append(kept, m)
-			}
-		}
-		m, err := chooseMember(kept, used, slot)
+		m, err := chooseMember(eligible, used, slot)
 		if err != nil {
 			return err
 		}
 		next := shardRecord{Member: m.ID, Path: shardPath(work.ID, work.Index, slot, s.NextAttempt), Attempt: s.NextAttempt, Hash: old.Hash}
 		s.NextAttempt++
 		s.Abandoned = append(s.Abandoned, next)
-		return d.putStripe(tx, work.ID, work.Index, s)
+		return d.putStripe(tx, work.ID, work.Index, s, nil)
 	})
 	d.state.Unlock()
 	if err != nil {
 		return false, err
 	}
 	next := &s.Abandoned[len(s.Abandoned)-1]
-	reader := body{op: o}
 	change, createErr := d.createShard(o.ctx, *next, bytes.NewReader(payload), int64(len(payload)))
 	next.Effect, err = change.Effect, createErr
 	if err == nil && change.Effect != core.Applied {
 		err = core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	if err == nil {
-		err = reader.fetch(reader.op.ctx, *next, payload)
+		err = d.readShard(o.ctx, *next, payload)
 	}
-	var changed bool
-	d.state.Lock()
-	saveErr := d.update(func(tx *bolt.Tx) error {
-		if err == nil && o.ctx.Err() == nil && tx.Bucket(refsKey).Get([]byte(work.ID)) != nil {
-			s.Shards[slot] = *next
-			s.Abandoned[len(s.Abandoned)-1] = old
-			changed = true
+	if err == nil {
+		published := s
+		published.Shards, published.Abandoned = slices.Clone(s.Shards), slices.Clone(s.Abandoned)
+		published.Shards[slot], published.Abandoned[len(published.Abandoned)-1] = *next, old
+		change, publishErr := d.publishPlacement(o.ctx, work.ID, work.Index, published)
+		if change.Effect == core.Applied {
+			work.Stripe = published
+			return true, publishErr
 		}
-		return d.putStripe(tx, work.ID, work.Index, s)
-	})
-	d.state.Unlock()
+		if change.Effect == core.Unknown {
+			return false, publishErr
+		}
+		err = publishErr
+	}
+	saveErr := d.saveStripe(work.ID, work.Index, s, nil)
 	if saveErr == nil {
 		work.Stripe = s
 	}
-	return changed && saveErr == nil, errors.Join(err, saveErr, o.ctx.Err())
+	return false, errors.Join(err, saveErr, o.ctx.Err())
 }

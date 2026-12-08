@@ -59,7 +59,7 @@ func (c *Core) Copy(ctx context.Context, principal Principal, source, target Add
 		opened, err = c.openAt(ctx, principal, from, OpenOptions{Selection: policy.Source})
 	} else {
 		u, _, admissionErr := c.admitChecked(ctx, principal, ReadAction, source)
-		opened, err = c.openUse(ctx, principal, u, OpenOptions{Selection: policy.Source}, admissionErr, nil)
+		opened, err = c.openUse(ctx, principal, u, OpenOptions{Selection: policy.Source}, admissionErr, nil, nil)
 	}
 	if err != nil {
 		return Change{Effect: Unchanged}, err

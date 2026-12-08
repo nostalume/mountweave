@@ -27,26 +27,20 @@ func (d *Driver) repair(o *operation, limit int, cursor *scanCursor) (result Mai
 	var buffers [][]byte
 	defer func() {
 		if buffers != nil {
-			d.release()
+			d.release(d.layout.ShardBytes)
 		}
 	}()
 	for result.Visited < limit {
 		if err = o.ctx.Err(); err != nil {
 			break
 		}
-		d.state.Lock()
-		work, found, scanErr := d.nextStripe(cursor, false)
-		live, active := false, d.active[work.ID] != nil
-		if scanErr == nil && found {
-			scanErr = d.db.View(func(tx *bolt.Tx) error { live = tx.Bucket(refsKey).Get([]byte(work.ID)) != nil; return nil })
-		}
-		d.state.Unlock()
+		work, found, scanErr := d.liveStripe(cursor)
 		if scanErr != nil || !found {
 			err = scanErr
 			break
 		}
 		result.Visited++
-		if !live || active || work.Index < 0 {
+		if !work.Live {
 			continue
 		}
 		// Validate recorded placement before making native requests.
@@ -60,12 +54,12 @@ func (d *Driver) repair(o *operation, limit int, cursor *scanCursor) (result Mai
 			break
 		}
 		if buffers == nil {
-			if err = d.reserve(o.ctx); err != nil {
+			if err = d.reserve(o.ctx, d.layout.ShardBytes); err != nil {
 				break
 			}
-			buffers = d.buffers()
+			buffers = d.buffers(d.layout.ShardBytes)
 		}
-		failures, loadErr := d.loadVerified(o, work.Stripe, buffers, -1)
+		failures, loadErr := d.loadVerified(o.ctx, work.Stripe, buffers, -1)
 		if loadErr != nil {
 			err = loadErr
 			break
@@ -77,14 +71,15 @@ func (d *Driver) repair(o *operation, limit int, cursor *scanCursor) (result Mai
 				exclude[work.Stripe.Shards[slot].Member] = true
 			}
 		}
+		width := d.layout.shardWidth(work.Stripe)
 		for slot, failure := range failures {
 			if failure == nil {
 				continue
 			}
-			changed, placeErr := d.placeShard(o, &work, slot, buffers[slot], exclude, false)
+			changed, placeErr := d.placeShard(o, &work, slot, buffers[slot][:width], exclude, false)
 			if changed {
 				result.Changed++
-				result.Bytes += int64(d.layout.ShardBytes)
+				result.Bytes += int64(width)
 			}
 			if placeErr != nil {
 				err = placeErr
@@ -105,49 +100,28 @@ func (d *Driver) repair(o *operation, limit int, cursor *scanCursor) (result Mai
 // loadVerified reuses the caller's stripe budget. Missing slots have zero length
 // but retain capacity, so the codec reconstructs into the same buffers.
 // skip is an already-failed source, avoiding its repeated native request in Drain.
-func (d *Driver) loadVerified(o *operation, s stripeRecord, buffers [][]byte, skip int) ([]error, error) {
+func (d *Driver) loadVerified(ctx context.Context, s stripeRecord, buffers [][]byte, skip int) ([]error, error) {
 	shards, failures := make([][]byte, len(s.Shards)), make([]error, len(s.Shards))
-	reader := body{op: o}
-	fetch := func(slot int) {
+	width := d.layout.shardWidth(s)
+	for slot := range shards {
 		shards[slot] = buffers[slot][:0]
-		if slot == skip {
-			failures[slot] = core.Fail(core.MountUnavailable, nil)
-			return
-		}
-		failures[slot] = reader.fetch(reader.op.ctx, s.Shards[slot], buffers[slot])
-		if failures[slot] == nil {
-			shards[slot] = buffers[slot]
-		}
 	}
-	if skip < 0 {
-		parallel(len(s.Shards), d.opts.Concurrency, fetch)
-	} else {
-		for slot := range shards {
-			shards[slot] = buffers[slot][:0]
-		}
+	count := len(shards)
+	if skip >= 0 {
+		// With one parity shard, recovery needs every other slot.
 		failures[skip] = core.Fail(core.MountUnavailable, nil)
-		// A known lost source needs k verified inputs, not a whole scrub. Batches
-		// preserve the configured native concurrency without over-fetching parity.
-		for next, valid := 0, 0; next < len(shards) && valid < d.layout.Data; {
-			var slots []int
-			for next < len(shards) && len(slots) < min(d.opts.Concurrency, d.layout.Data-valid) {
-				slot := next
-				next++
-				if slot != skip {
-					slots = append(slots, slot)
-				}
-			}
-			parallel(len(slots), d.opts.Concurrency, func(j int) { fetch(slots[j]) })
-			for _, slot := range slots {
-				if failures[slot] == nil {
-					valid++
-				}
-			}
-			if o.ctx.Err() != nil {
-				break
-			}
-		}
+		count--
 	}
+	parallel(count, d.opts.Concurrency, func(slot int) {
+		if skip >= 0 && slot >= skip {
+			slot++
+		}
+		payload := buffers[slot][:width]
+		failures[slot] = d.readShard(ctx, s.Shards[slot], payload)
+		if failures[slot] == nil {
+			shards[slot] = payload
+		}
+	})
 	valid := 0
 	for i, failure := range failures {
 		var cleanup *cleanupFailure
@@ -158,7 +132,7 @@ func (d *Driver) loadVerified(o *operation, s stripeRecord, buffers [][]byte, sk
 			valid++
 		}
 	}
-	if err := o.ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if valid < d.layout.Data {

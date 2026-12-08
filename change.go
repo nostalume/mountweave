@@ -76,7 +76,8 @@ type RemoveOptions struct {
 	// Target constrains the native deletion. Zero allows either kind.
 	Target RemoveTarget `json:"target,omitempty"`
 	// Disposition selects strict removal. Zero uses the source's ordinary removal.
-	Disposition RemoveDisposition `json:"disposition,omitempty"`
+	Disposition   RemoveDisposition `json:"disposition,omitempty"`
+	KeyConstraint *KeyConstraint    `json:"-"`
 }
 
 func (c *Core) Mkdir(ctx context.Context, p Principal, target Address) (result Change, err error) {
@@ -154,6 +155,10 @@ func (c *Core) removeUse(u *use, options RemoveOptions, err error) (Change, erro
 		return Change{Effect: Unchanged}, err
 	}
 	defer u.release()
+	options.KeyConstraint, err = u.nativeKeyConstraint(options.KeyConstraint)
+	if err != nil {
+		return Change{Effect: Unchanged}, err
+	}
 	if options.Disposition != "" {
 		remover, ok := u.mount.driver.(DispositionRemover)
 		if !ok {

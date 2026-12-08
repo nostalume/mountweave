@@ -8,6 +8,7 @@ import (
 
 	"strconv"
 	"strings"
+	"time"
 
 	core "github.com/nostalume/mountweave"
 	"github.com/nostalume/mountweave/protocols/internal/httpwire"
@@ -128,15 +129,24 @@ func (h *Handler) propfind(w http.ResponseWriter, r *http.Request, p core.Princi
 		return
 	}
 	ctx := r.Context()
-	if value == "1" {
-		selection, captureErr := h.files.Capture(ctx, core.AddressAccess{Address: a})
-		if captureErr != nil {
-			h.failure(w, r, captureErr)
+	projected := h.options.Root.IsPrefix()
+	if value == "1" || projected {
+		ctx, err = h.viewContext(ctx, a)
+		if err != nil {
+			h.failure(w, r, err)
 			return
 		}
-		ctx = selection.Context(ctx)
 	}
-	entry, err := h.files.Stat(ctx, p, a, core.ReadSelection{When: conditions.When})
+	selection := core.ReadSelection{When: conditions.When}
+	var entry core.Entry
+	if projected {
+		entry, err = h.keyEntry(ctx, p, a, core.StatAction, selection)
+		if err == nil && entry.Kind == core.File && strings.HasSuffix(r.URL.Path, "/") {
+			err = core.Fail(core.NotDirectory, nil)
+		}
+	} else {
+		entry, err = h.files.Stat(ctx, p, a, selection)
+	}
 	if err != nil {
 		h.failure(w, r, err)
 		return
@@ -191,6 +201,11 @@ func propertyAvailable(e core.Entry, name xml.Name) bool {
 }
 
 func (h *Handler) propertyResponse(encoder *xml.Encoder, entry core.Entry, query propertyQuery) error {
+	if h.options.Root.IsPrefix() && entry.ModifiedAt == nil {
+		// Some clients require this property even when the object has no date.
+		unknown := time.Unix(0, 0).UTC()
+		entry.ModifiedAt = &unknown
+	}
 	response := xml.StartElement{Name: xml.Name{Space: "DAV:", Local: "response"}}
 	if err := encoder.EncodeToken(response); err != nil {
 		return err

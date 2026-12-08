@@ -246,10 +246,8 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	if i.failed != nil {
 		return nil, i.failed
 	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(i.life, cancel)
-	defer cancel()
-	defer stop()
+	call, scope := childscan.PageContext(ctx, i.life)
+	defer scope.End()
 	files, err := i.listing.next(call)
 	if cause := call.Err(); cause != nil {
 		if err == io.EOF {
@@ -269,11 +267,8 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 }
 
 func (d *Driver) Open(ctx context.Context, address core.NativeAddress, o core.OpenOptions) (core.Opened, error) {
-	if err := o.Validate(); err != nil {
+	if err := httpcontent.ValidateUnconditionalStream(o); err != nil {
 		return core.Opened{}, err
-	}
-	if o.Mode != core.StreamRead || o.NoFollow || o.Selection.Version != "" || !o.Selection.When.Empty() {
-		return core.Opened{}, core.Fail(core.UnsupportedOperation, nil)
 	}
 	if err := d.check(ctx, address); err != nil {
 		return core.Opened{}, err

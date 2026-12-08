@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"time"
 
-	core "github.com/nostalume/mountweave"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -24,7 +23,7 @@ type listedPart struct {
 	ChecksumCRC32 string `xml:",omitempty"`
 }
 
-func (h *Handler) listParts(w http.ResponseWriter, r *http.Request, a uploadAccess, address core.Address, q url.Values) error {
+func (h *Handler) listParts(w http.ResponseWriter, r *http.Request, a uploadAccess, q url.Values) error {
 	page := struct {
 		XMLName               xml.Name `xml:"ListPartsResult"`
 		Bucket, Key, UploadId string
@@ -99,7 +98,7 @@ func (h *Handler) listParts(w http.ResponseWriter, r *http.Request, a uploadAcce
 	if err != nil {
 		return err
 	}
-	if _, err := m.bound(ctx, record, address); err != nil {
+	if _, err := m.bound(ctx, record); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

@@ -21,6 +21,7 @@ import (
 // host to maintain unversioned name-removal semantics for this binding.
 type Bucket struct {
 	Space             string
+	Prefix            string // Optional literal, slash-terminated root within Space.
 	UnversionedDelete bool
 }
 
@@ -52,7 +53,8 @@ func New(files *core.Core, options Options) (*Handler, error) {
 		return nil, core.Fail(core.InvalidRequest, nil)
 	}
 	for name, bucket := range options.Buckets {
-		if !validBucket(name) || core.ValidatePath(bucket.Space) != nil {
+		if !validBucket(name) || core.Prefix(bucket.Space, bucket.Prefix).Validate() != nil ||
+			bucket.Prefix != "" && !strings.HasSuffix(bucket.Prefix, "/") {
 			return nil, core.Fail(core.InvalidRequest, nil)
 		}
 	}
@@ -116,7 +118,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err, nil)
 		return
 	}
-	actor, payload, err := h.authenticate(r, target, time.Now())
+	actor, payload, err := h.authenticate(r, target, query, time.Now())
 	if err != nil {
 		h.fail(w, r, err, nil)
 		return
@@ -136,18 +138,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if key == "" {
-		if err := h.list(w, r, actor, name, bucket.Space, query); err != nil {
+		if err := h.list(w, r, actor, name, bucket, query); err != nil {
 			h.fail(w, r, err, nil)
 		}
 		return
 	}
-	address := core.Key(bucket.Space, key)
+	address := core.Key(bucket.Space, bucket.Prefix+key)
 	if op != noMultipart {
 		if !validXMLName(key) || address.Validate() != nil {
 			h.fail(w, r, fault(http.StatusBadRequest, "InvalidArgument"), nil)
 			return
 		}
-		h.serveMultipart(w, r, uploadAccess{id: query.Get("uploadId"), bucket: name, key: key, actor: actor}, address, op, query, payload)
+		h.serveMultipart(w, r, uploadAccess{
+			id: query.Get("uploadId"), bucket: name, key: key, actor: actor, address: address,
+		}, op, query, payload)
 		return
 	}
 	selection := core.ReadSelection{Version: core.Version(query.Get("versionId"))}

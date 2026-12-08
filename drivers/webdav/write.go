@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 
 	core "github.com/nostalume/mountweave"
 	"github.com/nostalume/mountweave/drivers/internal/upload"
@@ -95,20 +97,54 @@ func (d *Driver) Mkdir(ctx context.Context, p core.NativeAddress) (core.Change, 
 	return core.Change{Effect: core.Unknown}, errors.Join(failure, err)
 }
 
+// RemovePrivateFile is available to Pool for its exclusive collection of
+// never-reused file names. The caller must prevent other writers from replacing
+// a file with a collection. WebDAV has no general non-recursive DELETE.
+func (d *Driver) RemovePrivateFile(ctx context.Context, p core.NativeAddress) (core.Change, error) {
+	unchanged := core.Change{Effect: core.Unchanged}
+	target, err := d.target(p)
+	if err != nil {
+		return unchanged, err
+	}
+	if p.Value() == "/" {
+		return unchanged, core.Fail(core.UnsupportedOperation, nil)
+	}
+	meta, err := d.stat(ctx, target)
+	if err != nil {
+		return unchanged, err
+	}
+	if meta.Kind != core.File {
+		return unchanged, core.Fail(core.NotFile, nil)
+	}
+	validator := meta.Evidence.Validator
+	if !validator.Valid() || strings.HasPrefix(validator.Tag, "W/") {
+		return unchanged, core.Fail(core.UnsupportedOperation, errors.New("WebDAV private removal requires a strong ETag"))
+	}
+	return d.delete(ctx, target, http.Header{"If-Match": {validator.Tag}})
+}
+
 // RemoveSubtree maps an explicit recursive grant to one native DELETE.
 func (d *Driver) RemoveSubtree(ctx context.Context, p core.NativeAddress, _ core.TreeOptions) (core.Change, error) {
+	unchanged := core.Change{Effect: core.Unchanged}
+	if err := ctx.Err(); err != nil {
+		return unchanged, err
+	}
+	target, err := d.target(p)
+	if err != nil {
+		return unchanged, err
+	}
+	if p.Value() == "/" {
+		return unchanged, core.Fail(core.UnsupportedOperation, nil)
+	}
+	return d.delete(ctx, target, http.Header{"Depth": {"infinity"}})
+}
+
+func (d *Driver) delete(ctx context.Context, target *url.URL, headers http.Header) (core.Change, error) {
 	result := core.Change{Effect: core.Unchanged}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	target, err := d.target(p)
-	if err != nil {
-		return result, err
-	}
-	if p.Value() == "/" {
-		return result, core.Fail(core.UnsupportedOperation, nil)
-	}
-	response, err := d.request(ctx, http.MethodDelete, target, nil, http.Header{"Depth": {"infinity"}})
+	response, err := d.request(ctx, http.MethodDelete, target, nil, headers)
 	if err != nil {
 		return core.Change{Effect: core.Unknown}, err
 	}

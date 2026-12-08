@@ -153,13 +153,7 @@ func decodeReceipt(data []byte, status int, action string) (result receipt, err 
 }
 
 func (d *Driver) active(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
-	}
-	return nil
+	return httpcontent.CheckActive(ctx, &d.closed)
 }
 
 func (d *Driver) get(ctx context.Context, client *http.Client, target, byteRange string) (*http.Response, error) {

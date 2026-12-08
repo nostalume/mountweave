@@ -8,50 +8,36 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
+	"time"
 
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/drivers/internal/upload"
 	bolt "go.etcd.io/bbolt"
 )
 
-func (d *Driver) Create(ctx context.Context, pAddress core.NativeAddress, input io.Reader, length *int64) (core.Change, error) {
-	if pAddress.Namespace() != core.TreeNamespace {
-		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation,
-			nil)
-	}
-	p := pAddress.Value()
-
-	return d.write(ctx, p, input, length, core.PublicationOptions{When: core.IfAbsent()}, core.Validator{})
-}
-func (d *Driver) Publish(ctx context.Context, pAddress core.NativeAddress, input io.Reader, length *int64, options core.PublicationOptions) (core.Change, error) {
-	if pAddress.Namespace() != core.TreeNamespace {
-		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation,
-			nil)
-	}
-	p := pAddress.Value()
-
-	return d.write(ctx, p, input, length, options, core.Validator{})
+func (d *Driver) Create(ctx context.Context, address core.NativeAddress, input io.Reader, length *int64) (core.Change, error) {
+	return d.Publish(ctx, address, input, length, core.PublicationOptions{When: core.IfAbsent()})
 }
 
-func (d *Driver) PublishForMove(ctx context.Context, p core.NativeAddress, parent core.Validator, input io.Reader, length *int64) (core.Change, error) {
-	if p.Namespace() != core.TreeNamespace || parent == (core.Validator{}) {
-		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
-	}
-	return d.write(ctx, p.Value(), input, length, core.PublicationOptions{When: core.IfAbsent()}, parent)
-}
-
-// The parent identity is captured before input. The final name is resolved in
-// that same directory, even after a rename; an unlinked parent cannot publish.
-func (d *Driver) write(ctx context.Context, p string, input io.Reader, length *int64, options core.PublicationOptions, expected core.Validator) (result core.Change, err error) {
-	replace := !options.When.IsAbsent()
-	if err := options.When.ForDomain("pool-generation"); err != nil {
-		return core.Change{Effect: core.Unchanged}, err
-	}
+func (d *Driver) Publish(ctx context.Context, address core.NativeAddress, input io.Reader, length *int64, options core.PublicationOptions) (result core.Change, err error) {
 	result.Effect = core.Unchanged
-	if err = core.ValidatePath(p); err != nil {
-		return
+	key, err := objectKey(address)
+	if err != nil {
+		return result, err
 	}
-	if p == "/" || input == nil || (length != nil && *length < 0) {
+	if err := options.When.ForDomain("pool-generation"); err != nil {
+		return result, err
+	}
+	if input == nil || (length != nil && *length < 0) {
 		return result, core.Fail(core.InvalidRequest, nil)
+	}
+	view, err := constrainKey(key, options.KeyConstraint)
+	if err != nil {
+		return result, err
+	}
+	if view.collection && (length == nil || *length != 0) {
+		return result, core.Fail(core.InvalidRequest, errors.New("a collection marker needs an empty body"))
 	}
 	if length != nil {
 		n := *length
@@ -63,35 +49,11 @@ func (d *Driver) write(ctx context.Context, p string, input io.Reader, length *i
 	}
 	defer o.finish()
 	defer func() { err = errors.Join(err, o.ctx.Err()) }()
-	var parent, name string
-	err = d.db.View(func(tx *bolt.Tx) error {
-		var e error
-		parent, name, e = parentAt(tx, p)
-		if e != nil {
-			return e
-		}
-		if expected != (core.Validator{}) && expected != directoryValidator(parent) {
-			return core.Fail(core.PreconditionFailed, nil)
-		}
-		if raw := tx.Bucket(entriesKey).Get(entryKey(parent, name)); raw != nil {
-			var old entryRecord
-			if e := decode(raw, &old); e != nil {
-				return e
-			}
-			if old.Directory {
-				return core.Fail(core.NotFile, nil)
-			}
-			if !replace {
-				return core.Fail(core.AlreadyExists, nil)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return
-	}
-	key := string(entryKey(parent, name))
 	d.mu.Lock()
+	if err = d.writeErr; err != nil {
+		d.mu.Unlock()
+		return result, err
+	}
 	if d.writes[key] {
 		d.mu.Unlock()
 		return result, core.Fail(core.UpstreamThrottled, nil)
@@ -99,17 +61,59 @@ func (d *Driver) write(ctx context.Context, p string, input io.Reader, length *i
 	d.writes[key] = true
 	d.mu.Unlock()
 	defer func() { d.mu.Lock(); delete(d.writes, key); d.mu.Unlock() }()
+	before := core.TargetUnknown
+	defer func() { result.Before = before }()
+	check := func(tx *bolt.Tx) error {
+		if err := view.check(tx, key); err != nil {
+			return err
+		}
+		f, err := fileAt(tx, key)
+		if core.CodeOf(err) == core.NotFound {
+			before = core.TargetMissing
+			return options.When.Check(core.Evidence{}, false)
+		}
+		if err != nil {
+			return err
+		}
+		before = core.TargetPresent
+		if options.When.IsAbsent() {
+			return core.Fail(core.AlreadyExists, nil)
+		}
+		return options.When.Check(metadata(key, f).Evidence, true)
+	}
+	width, admissionWidth := d.layout.ShardBytes, 1
+	if length != nil {
+		width = d.layout.widthFor(*length)
+		admissionWidth = width
+	}
 	d.state.Lock()
-	err = d.db.View(func(tx *bolt.Tx) error { return d.coverage(tx) })
+	err = d.db.View(func(tx *bolt.Tx) error {
+		if err := check(tx); err != nil {
+			return err
+		}
+		return d.coverage(tx, admissionWidth)
+	})
 	d.state.Unlock()
 	if err != nil {
 		return
 	}
-	if err = d.reserve(o.ctx); err != nil {
-		return
+	maxStripes := d.maxCatalogStripes()
+	if length != nil && stripeCount(*length, d.layout.stripeBytes()) > maxStripes {
+		return result, catalogTooLarge()
 	}
-	defer d.release()
-	shards := d.buffers()
+	var probe [1]byte
+	var window []byte
+	var shards [][]byte
+	data := probe[:]
+	if width != 0 {
+		if err = d.reserve(o.ctx, width); err != nil {
+			return
+		}
+		defer d.release(width)
+		shards = make([][]byte, d.layout.Data+d.layout.Parity)
+		window = make([]byte, len(shards)*width)
+		data = window[:d.layout.Data*width]
+	}
 	f := fileRecord{ID: rand.Text()}
 	d.state.Lock()
 	d.active[f.ID] = make(map[string]bool)
@@ -118,7 +122,7 @@ func (d *Driver) write(ctx context.Context, p string, input io.Reader, length *i
 		if e != nil {
 			return e
 		}
-		u := uploadRecord{Path: p}
+		var u uploadRecord
 		if e = b.Put(headerKey, encode(u)); e != nil {
 			return e
 		}
@@ -129,14 +133,12 @@ func (d *Driver) write(ctx context.Context, p string, input io.Reader, length *i
 	if err != nil {
 		return
 	}
+	catalogBytes := 0
 	for {
 		if err = o.ctx.Err(); err != nil {
 			return
 		}
-		for _, b := range shards {
-			clear(b)
-		}
-		size, endErr := readStripe(o.ctx, input, shards[:d.layout.Data])
+		size, endErr := readStripe(o.ctx, input, data)
 		if endErr != nil && endErr != io.EOF {
 			return result, endErr
 		}
@@ -144,11 +146,17 @@ func (d *Driver) write(ctx context.Context, p string, input io.Reader, length *i
 			return result, core.Fail(core.InvalidRequest, errors.New("input exceeds declared length"))
 		}
 		if size > 0 {
+			shardWidth := d.layout.widthFor(int64(size))
+			clear(window[size : d.layout.Data*shardWidth])
+			splitShards(shards, window, shardWidth)
 			if err = d.codec.Encode(shards); err != nil {
 				return
 			}
-			if err = d.writeStripe(o.ctx, f.ID, f.Stripes, size, shards); err != nil {
+			if err = d.writeStripe(o.ctx, f.ID, f.Stripes, size, shards, &catalogBytes); err != nil {
 				return
+			}
+			if catalogBytes > maxCatalogRecord {
+				return result, catalogTooLarge()
 			}
 			f.Length += int64(size)
 			f.Stripes++
@@ -160,138 +168,78 @@ func (d *Driver) write(ctx context.Context, p string, input io.Reader, length *i
 	if length != nil && f.Length != *length {
 		return result, io.ErrUnexpectedEOF
 	}
-	before := core.TargetUnknown
-	result, err = d.commit(o.ctx, func(tx *bolt.Tx) error {
-		if expected != (core.Validator{}) {
-			current, _, err := parentAt(tx, p)
-			if err != nil {
-				return err
-			}
-			if current != parent {
-				return core.Fail(core.PreconditionFailed, nil)
-			}
-		}
-		if tx.Bucket(dirsKey).Get([]byte(parent)) == nil {
-			return core.Fail(core.NotFound, nil)
-		}
-		entry := entryRecord{ID: f.ID, Generation: f.ID}
-		before = core.TargetMissing
-		var previous core.Evidence
-		if raw := tx.Bucket(entriesKey).Get([]byte(key)); raw != nil {
-			before = core.TargetPresent
-			var old entryRecord
-			if e := decode(raw, &old); e != nil {
-				return e
-			}
-			if old.Directory {
-				return core.Fail(core.NotFile, nil)
-			}
-			if !replace {
-				return core.Fail(core.AlreadyExists, nil)
-			}
-			previous = metadata(name, old, fileRecord{ID: old.Generation}).Evidence
-			if err := options.When.Check(previous, true); err != nil {
-				return err
-			}
-			entry.ID = old.ID
-			if e := markUnreferenced(tx, old.Generation); e != nil {
-				return e
-			}
-		} else if err := options.When.Check(previous, false); err != nil {
-			return err
-		}
-		if e := tx.Bucket(filesKey).Put([]byte(f.ID), encode(f)); e != nil {
-			return e
-		}
-		if e := tx.Bucket(entriesKey).Put([]byte(key), encode(entry)); e != nil {
-			return e
-		}
-		if e := tx.Bucket(refsKey).Put([]byte(f.ID), []byte(entry.ID)); e != nil {
-			return e
-		}
-		b := tx.Bucket(uploadsKey).Bucket([]byte(f.ID))
-		var u uploadRecord
-		if e := decode(b.Get(headerKey), &u); e != nil {
-			return e
-		}
-		u.Complete = true
-		if e := b.Put(headerKey, encode(u)); e != nil {
-			return e
-		}
-		return queueGarbage(tx, f.ID, u)
-	})
-	result.Before = before
-	if result.Effect == core.Applied {
-		result.Evidence = metadata(name, entryRecord{}, f).Evidence
-	}
-	return
+	f.ModifiedAt = time.Now().UTC()
+	return d.publish(o.ctx, key, &f, check)
 }
 
-func readStripe(ctx context.Context, input io.Reader, data [][]byte) (total int, err error) {
-	empty := 0
-	for _, b := range data {
-		for offset := 0; offset < len(b); {
-			if err = ctx.Err(); err != nil {
-				return
-			}
-			n, cause := input.Read(b[offset:])
-			if n < 0 || n > len(b)-offset {
-				return total, core.Fail(core.InvalidUpstreamResponse, nil)
-			}
-			total += n
-			offset += n
-			if cause != nil {
-				return total, cause
-			}
-			if n == 0 {
-				empty++
-				if empty == 100 {
-					return total, io.ErrNoProgress
-				}
-			} else {
-				empty = 0
-			}
-		}
+func readStripe(ctx context.Context, input io.Reader, data []byte) (int, error) {
+	n, err := upload.ReadChunk(ctx, input, data)
+	if err == upload.ErrRead {
+		err = core.Fail(core.InvalidUpstreamResponse, nil)
 	}
-	return
+	return n, err
 }
 
-func (d *Driver) saveStripe(id string, index int64, s stripeRecord) error {
+func (d *Driver) saveStripe(id string, index int64, s stripeRecord, catalogBytes *int) error {
 	d.state.Lock()
 	defer d.state.Unlock()
-	return d.update(func(tx *bolt.Tx) error { return d.putStripe(tx, id, index, s) })
+	return d.update(func(tx *bolt.Tx) error { return d.putStripe(tx, id, index, s, catalogBytes) })
 }
-func (d *Driver) candidates(tx *bolt.Tx) ([]memberRecord, error) {
-	var eligible []memberRecord
-	err := tx.Bucket(membersKey).ForEach(func(_, raw []byte) error {
+func (d *Driver) visitWritable(tx *bolt.Tx, width int, visit func(memberRecord)) (readOnly bool, err error) {
+	err = tx.Bucket(membersKey).ForEach(func(_, raw []byte) error {
 		var m memberRecord
 		if err := decode(raw, &m); err != nil {
 			return err
 		}
-		if m.Removed || m.Draining {
+		native := d.availableMember(m.ID)
+		if m.Removed || m.Draining || native == nil {
 			return nil
 		}
-		if _, ok := d.availableMember(m.ID).(core.FileCreator); !ok {
+		if _, ok := native.(core.FileCreator); !ok {
+			readOnly = true
 			return nil
 		}
-		if m.MaxBytes > 0 && int64(d.layout.ShardBytes) > m.MaxBytes-m.UsedBytes {
-			return nil
+		if width == 0 || m.MaxBytes == 0 || int64(width) <= m.MaxBytes-m.UsedBytes {
+			visit(m)
 		}
-		eligible = append(eligible, m)
 		return nil
 	})
-	return eligible, err
+	return
 }
-func chooseMember(eligible []memberRecord, used map[string]bool, offset int) (memberRecord, error) {
-	least, count := int64(math.MaxInt64), 0
+
+type placementCandidate struct {
+	memberRecord
+	rank [3]int64
+}
+
+func (d *Driver) candidates(tx *bolt.Tx, exclude map[string]bool, width int) (eligible []placementCandidate, err error) {
+	// Count whole-shard slots by failure domain. Uncapped members have unknown
+	// headroom and are still eligible after members with known slots.
+	slots := make(map[string]int64)
+	_, err = d.visitWritable(tx, width, func(m memberRecord) {
+		if exclude[m.ID] {
+			return
+		}
+		known := max(0, m.MaxBytes-m.UsedBytes) / int64(width)
+		slots[m.FailureDomain] = min(math.MaxInt64-known, slots[m.FailureDomain]) + known
+		eligible = append(eligible, placementCandidate{memberRecord: m, rank: [3]int64{0, known, -m.UsedBytes}})
+	})
+	for i := range eligible {
+		eligible[i].rank[0] = slots[eligible[i].FailureDomain]
+	}
+	return
+}
+func chooseMember(eligible []placementCandidate, used map[string]bool, offset int) (memberRecord, error) {
+	var best [3]int64
+	count := 0
 	for _, m := range eligible {
 		if used[m.FailureDomain] {
 			continue
 		}
-		if m.UsedBytes < least {
-			least, count = m.UsedBytes, 0
+		if count == 0 || slices.Compare(m.rank[:], best[:]) > 0 {
+			best, count = m.rank, 0
 		}
-		if m.UsedBytes == least {
+		if m.rank == best {
 			count++
 		}
 	}
@@ -300,36 +248,20 @@ func chooseMember(eligible []memberRecord, used map[string]bool, offset int) (me
 	}
 	chosen := offset % count
 	for _, m := range eligible {
-		if used[m.FailureDomain] || m.UsedBytes != least {
+		if used[m.FailureDomain] || m.rank != best {
 			continue
 		}
 		if chosen == 0 {
 			used[m.FailureDomain] = true
-			return m, nil
+			return m.memberRecord, nil
 		}
 		chosen--
 	}
 	return memberRecord{}, core.Fail(core.InternalError, nil)
 }
-func (d *Driver) coverage(tx *bolt.Tx) error {
-	domains, readOnly := make(map[string]bool), false
-	err := tx.Bucket(membersKey).ForEach(func(_, raw []byte) error {
-		var m memberRecord
-		if err := decode(raw, &m); err != nil {
-			return err
-		}
-		if m.Removed || m.Draining || d.availableMember(m.ID) == nil {
-			return nil
-		}
-		if _, ok := d.availableMember(m.ID).(core.FileCreator); !ok {
-			readOnly = true
-			return nil
-		}
-		if m.MaxBytes == 0 || int64(d.layout.ShardBytes) <= m.MaxBytes-m.UsedBytes {
-			domains[m.FailureDomain] = true
-		}
-		return nil
-	})
+func (d *Driver) coverage(tx *bolt.Tx, width int) error {
+	domains := make(map[string]bool)
+	readOnly, err := d.visitWritable(tx, width, func(m memberRecord) { domains[m.FailureDomain] = true })
 	if err != nil {
 		return err
 	}
@@ -342,8 +274,15 @@ func (d *Driver) coverage(tx *bolt.Tx) error {
 	}
 	return nil
 }
-func (d *Driver) writeStripe(ctx context.Context, id string, index int64, size int, data [][]byte) error {
+func (d *Driver) writeStripe(ctx context.Context, id string, index int64, size int, data [][]byte, catalogBytes *int) error {
 	s := stripeRecord{Bytes: size, NextAttempt: 1, Shards: make([]shardRecord, len(data))}
+	width := len(data[0])
+	if width != d.layout.ShardBytes {
+		s.ShardBytes = width
+	}
+	for i, shard := range data {
+		s.Shards[i].Hash = sha256.Sum256(shard)
+	}
 	used := make(map[string]bool)
 	d.state.Lock()
 	err := d.update(func(tx *bolt.Tx) error {
@@ -352,7 +291,7 @@ func (d *Driver) writeStripe(ctx context.Context, id string, index int64, size i
 			return err
 		}
 		s.Membership = cfg.Membership
-		eligible, err := d.candidates(tx)
+		eligible, err := d.candidates(tx, nil, width)
 		if err != nil {
 			return err
 		}
@@ -361,9 +300,9 @@ func (d *Driver) writeStripe(ctx context.Context, id string, index int64, size i
 			if err != nil {
 				return err
 			}
-			s.Shards[i] = shardRecord{Member: m.ID, Path: shardPath(id, index, i, 0), Hash: sha256.Sum256(data[i])}
+			s.Shards[i].Member, s.Shards[i].Path = m.ID, shardPath(id, index, i, 0)
 		}
-		return d.putStripe(tx, id, index, s)
+		return d.putStripe(tx, id, index, s, nil)
 	})
 	d.state.Unlock()
 	if err != nil {
@@ -392,7 +331,7 @@ func (d *Driver) writeStripe(ctx context.Context, id string, index int64, size i
 		for results[i] != nil && ctx.Err() == nil {
 			d.state.Lock()
 			err = d.update(func(tx *bolt.Tx) error {
-				eligible, err := d.candidates(tx)
+				eligible, err := d.candidates(tx, nil, width)
 				if err != nil {
 					return err
 				}
@@ -400,7 +339,7 @@ func (d *Driver) writeStripe(ctx context.Context, id string, index int64, size i
 				if err != nil {
 					return err
 				}
-				next := shardRecord{Member: m.ID, Path: shardPath(id, index, i, s.NextAttempt), Attempt: s.NextAttempt, Hash: sha256.Sum256(data[i])}
+				next := shardRecord{Member: m.ID, Path: shardPath(id, index, i, s.NextAttempt), Attempt: s.NextAttempt, Hash: s.Shards[i].Hash}
 				s.NextAttempt++
 				s.Abandoned = append(s.Abandoned, s.Shards[i])
 				s.Shards[i] = next
@@ -409,7 +348,7 @@ func (d *Driver) writeStripe(ctx context.Context, id string, index int64, size i
 					return err
 				}
 				s.Membership = cfg.Membership
-				return d.putStripe(tx, id, index, s)
+				return d.putStripe(tx, id, index, s, nil)
 			})
 			d.state.Unlock()
 			if err != nil {
@@ -419,7 +358,7 @@ func (d *Driver) writeStripe(ctx context.Context, id string, index int64, size i
 			write(i)
 		}
 	}
-	return errors.Join(errors.Join(results...), d.saveStripe(id, index, s), ctx.Err())
+	return errors.Join(errors.Join(results...), d.saveStripe(id, index, s, catalogBytes), ctx.Err())
 }
 
 var _ core.FilePublisher = (*Driver)(nil)

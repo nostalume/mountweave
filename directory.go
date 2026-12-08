@@ -111,7 +111,7 @@ func (d *directory) openFile(ctx context.Context, p Principal, at *location) (Co
 	}
 	c := at.mount.core
 	u, err := c.admitAt(ctx, p, ReadAction, at)
-	return c.openUse(ctx, p, u, OpenOptions{}, err, func(call context.Context) (Opened, error) { return d.native.OpenFile(call, path.Base(at.path)) })
+	return c.openUse(ctx, p, u, OpenOptions{}, err, func(call context.Context) (Opened, error) { return d.native.OpenFile(call, path.Base(at.path)) }, nil)
 }
 
 func (d *directory) removeChild(u *use, options RemoveOptions) (Change, error) {

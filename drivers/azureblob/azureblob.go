@@ -68,11 +68,8 @@ func (*Driver) SupportsNamespace(n core.Namespace) bool { return n == core.KeyNa
 func (d *Driver) Close() error { d.closed.Store(true); return nil }
 
 func (d *Driver) admit(ctx context.Context, p core.NativeAddress, prefix bool) error {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	if p.Namespace() != core.KeyNamespace {
 		return core.Fail(core.UnsupportedOperation, nil)

@@ -65,9 +65,9 @@ failure can surface during the copy when Core finalizes the stream.
 - [Input](../input/doc.go) seals bytes for reuse. [Transfer](../transfer/doc.go)
   pairs sealed input with durable upload intent and native checkpoints, using
   host-supplied persistence and binding checks.
-- [Pool](../drivers/pool/README.md) is a Driver. It serves one tree while owning
-  shard placement, publication, degraded reads and repair. Its private members
-  stay outside the visible mount namespace.
+- [Pool](../drivers/pool/README.md) serves an object namespace across private
+  member Drivers. It owns shard placement, a replicated catalog, degraded reads
+  and repair. Clients address logical keys through Core and the S3 export.
 
 For local builds, test fixtures and module releases, start with the
 [contribution guide](../CONTRIBUTING.md).

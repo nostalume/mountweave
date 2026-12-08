@@ -57,11 +57,8 @@ func (f item) at(uri string) error {
 }
 
 func (d *Driver) admit(ctx context.Context, p string) error {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	return core.ValidatePath(p)
 }

@@ -77,13 +77,7 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 }
 
 func (d *Driver) check(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
-	}
-	return nil
+	return httpcontent.CheckActive(ctx, &d.closed)
 }
 
 func (d *Driver) get(ctx context.Context, client *http.Client, route, byteRange string) (*http.Response, error) {

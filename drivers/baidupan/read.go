@@ -14,6 +14,7 @@ import (
 	"time"
 
 	core "github.com/nostalume/mountweave"
+	"github.com/nostalume/mountweave/drivers/internal/childscan"
 )
 
 type nativeItem struct {
@@ -197,9 +198,8 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	if i.done {
 		return nil, io.EOF
 	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(i.life, cancel)
-	defer func() { stop(); cancel() }()
+	call, scope := childscan.PageContext(ctx, i.life)
+	defer scope.End()
 	items, err := i.page(call)
 	if err == nil {
 		err = call.Err()

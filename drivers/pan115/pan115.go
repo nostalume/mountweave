@@ -102,11 +102,8 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 type nativeID = httpcontent.DecimalID
 
 func (d *Driver) check(ctx context.Context, p core.NativeAddress) error {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	if p.Namespace() != core.TreeNamespace {
 		return core.Fail(core.UnsupportedOperation, nil)
@@ -308,11 +305,8 @@ type envelope struct {
 }
 
 func (d *Driver) call(ctx context.Context, method, route string, query url.Values, fields map[string]string, out any) (err error) {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	var body bytes.Buffer
 	contentType := ""

@@ -208,8 +208,11 @@ the native HTTP status without inferring per-member effects.
 [RFC 4918](https://www.rfc-editor.org/rfc/rfc4918.html#section-9.6.1)
 
 The Driver provides subtree deletion alongside `Driver`, `FileCreator` and
-`DirectoryMaker`. Single-entry type-limited deletion, atomic relocation, complete
-publication, bound handles, LSTAT, NoFollow and resumable uploads are unsupported.
+`DirectoryMaker`. Pool can reclaim an immutable shard from its exclusive
+collection using a strong ETag and conditional DELETE. A collection or a file
+without a strong ETag leaves the reservation in place. General single-entry
+type-limited deletion, atomic relocation, complete publication, bound handles,
+LSTAT, NoFollow and resumable uploads are unsupported.
 Collection MOVE can partially succeed, and complete publication still needs a
 native staged commit.
 [Nextcloud chunked upload](https://docs.nextcloud.com/server/stable/developer_manual/client_apis/WebDAV/chunking.html)

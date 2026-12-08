@@ -153,17 +153,7 @@ func writeDomainProblem(w http.ResponseWriter, r *http.Request, id string, err e
 		return
 	}
 	status, code := domainStatus(err)
-	problem := map[string]any{"type": "about:blank", "title": http.StatusText(status), "status": status, "code": code, "request_id": id}
-	if result != nil {
-		problem["result"] = result
-	}
-	data, _ := json.Marshal(problem)
-	if status == 401 {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="files"`)
-	}
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
+	writeStatusProblem(w, r, id, status, code, nil, result)
 }
 func (h *Handler) operation(w http.ResponseWriter, r *http.Request, id string, p core.Principal) {
 	if _, err := singleQuery(r); err != nil {

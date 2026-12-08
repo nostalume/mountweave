@@ -49,7 +49,7 @@ func setup(t *testing.T) (*core.Core, http.Handler, string) {
 	return c, h, root
 }
 func assemble(root string) (*core.Core, http.Handler, error) {
-	c, err := core.New(core.Options{Authorize: func(ctx context.Context, p core.Principal, a core.Action, targetAddress core.Address) error {
+	c, err := core.New(core.Options{MaxCursors: 1, Authorize: func(ctx context.Context, p core.Principal, a core.Action, targetAddress core.Address) error {
 		if p == "writer" || p == "reader" && (a == core.StatAction || a == core.ListAction || a == core.ReadAction) {
 			return nil
 		}
@@ -167,9 +167,27 @@ func TestContentRangesConditionsAndHead(t *testing.T) {
 		t.Fatal("condition hid the file endpoint kind error", w.Code)
 	}
 }
-func TestConditionalListDoesNotAdvance(t *testing.T) {
+
+type shortListReply struct{ *httptest.ResponseRecorder }
+
+func (w shortListReply) Write(body []byte) (int, error) {
+	n, _ := w.ResponseRecorder.Write(body[:1])
+	return n, io.ErrClosedPipe
+}
+
+func TestListCursorDelivery(t *testing.T) {
 	_, h, _ := setup(t)
 	base := "/api/v1/fs/entries?path=%2Ffiles&limit=1"
+	interrupt := func(target string) {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.Header.Set("Authorization", "Bearer read-token")
+		w := shortListReply{httptest.NewRecorder()}
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || w.Body.String() != "{" {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	interrupt(base)
 	first := request(t, h, "GET", base, "read-token", nil)
 	var page core.Page
 	if err := json.Unmarshal(first.Body.Bytes(), &page); err != nil || page.NextCursor == nil {
@@ -180,6 +198,7 @@ func TestConditionalListDoesNotAdvance(t *testing.T) {
 	if conditional.Code != 304 {
 		t.Fatal(conditional.Code, conditional.Body.String())
 	}
+	interrupt(continuation)
 	next := request(t, h, "GET", continuation, "read-token", nil)
 	replay := request(t, h, "GET", continuation, "read-token", nil)
 	if next.Code != 200 || !bytes.Equal(next.Body.Bytes(), replay.Body.Bytes()) {

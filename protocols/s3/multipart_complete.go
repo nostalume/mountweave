@@ -112,7 +112,7 @@ func (h *Handler) parseComplete(w http.ResponseWriter, r *http.Request, payload 
 	return out, err
 }
 
-func (h *Handler) completeUpload(w http.ResponseWriter, r *http.Request, a uploadAccess, address core.Address, payload string) (*core.Change, error) {
+func (h *Handler) completeUpload(w http.ResponseWriter, r *http.Request, a uploadAccess, payload string) (*core.Change, error) {
 	m := h.multipart
 	ctx := r.Context()
 	req, err := h.parseComplete(w, r, payload)
@@ -142,7 +142,7 @@ func (h *Handler) completeUpload(w http.ResponseWriter, r *http.Request, a uploa
 	if err := allowComplete(record, digest, false); err != nil {
 		return nil, err
 	}
-	selected, err := m.bound(ctx, record, address)
+	selected, err := m.bound(ctx, record)
 	if err != nil {
 		return nil, err
 	}

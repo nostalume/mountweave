@@ -72,11 +72,8 @@ func (d *Driver) confirmRoot(ctx context.Context) error {
 func folderURL(id string) string { return endpoint + "/folders/" + url.PathEscape(id) }
 
 func (d *Driver) check(ctx context.Context, a core.NativeAddress) error {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	if a.Namespace() != core.TreeNamespace {
 		return core.Fail(core.UnsupportedOperation, nil)

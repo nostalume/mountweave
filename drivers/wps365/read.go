@@ -145,10 +145,8 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	if i.failed != nil {
 		return nil, i.failed
 	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(i.life, cancel)
-	defer cancel()
-	defer stop()
+	call, scope := childscan.PageContext(ctx, i.life)
+	defer scope.End()
 	files, err := i.next(call, n)
 	if err != nil && err != io.EOF {
 		i.failed = err

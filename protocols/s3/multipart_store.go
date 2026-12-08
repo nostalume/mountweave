@@ -178,18 +178,19 @@ func readUpload(tx *bolt.Tx, id string) (*bolt.Bucket, uploadRecord, error) {
 type uploadAccess struct {
 	id, bucket, key string
 	actor           core.Principal
+	address         core.Address
 }
 
 func (a uploadAccess) read(tx *bolt.Tx) (*bolt.Bucket, uploadRecord, error) {
 	b, r, err := readUpload(tx, a.id)
-	if err == nil && (r.Actor != a.actor || r.Bucket != a.bucket || r.Address.Value() != a.key) {
+	if err == nil && (r.Actor != a.actor || r.Bucket != a.bucket || r.Address != a.address) {
 		err = noUpload()
 	}
 	return b, r, err
 }
 
-func (m *multipart) create(ctx context.Context, a uploadAccess, address core.Address) (string, error) {
-	binding, selected, err := m.Bind(ctx, a.actor, a.bucket, address, "")
+func (m *multipart) create(ctx context.Context, a uploadAccess) (string, error) {
+	binding, selected, err := m.Bind(ctx, a.actor, a.bucket, a.address, "")
 	if err != nil {
 		return "", err
 	}
@@ -197,7 +198,7 @@ func (m *multipart) create(ctx context.Context, a uploadAccess, address core.Add
 		return "", core.Fail(core.InvalidRequest, nil)
 	}
 	id := rand.Text()
-	r := uploadRecord{Actor: a.actor, Bucket: a.bucket, Address: address, Binding: binding, Phase: receiving, Expires: time.Now().Add(m.Retention), Native: m.MaxCheckpointBytes > 0}
+	r := uploadRecord{Actor: a.actor, Bucket: a.bucket, Address: a.address, Binding: binding, Phase: receiving, Expires: time.Now().Add(m.Retention), Native: m.MaxCheckpointBytes > 0}
 	err = m.DB.Update(func(tx *bolt.Tx) error {
 		root := tx.Bucket(manifestRoot)
 		if err := ctx.Err(); err != nil {
@@ -224,11 +225,9 @@ func (m *multipart) create(ctx context.Context, a uploadAccess, address core.Add
 	return id, err
 }
 
-func (m *multipart) bound(ctx context.Context, r uploadRecord, address core.Address) (*core.Selection, error) {
-	if r.Address != address {
-		return nil, core.Fail(core.MountUnavailable, nil)
-	}
-	actual, selected, err := m.Bind(ctx, r.Actor, r.Bucket, address, r.Binding)
+// bound consumes a record whose access scope has been checked by uploadAccess.read.
+func (m *multipart) bound(ctx context.Context, r uploadRecord) (*core.Selection, error) {
+	actual, selected, err := m.Bind(ctx, r.Actor, r.Bucket, r.Address, r.Binding)
 	if err == nil && (actual != r.Binding || selected == nil) {
 		err = core.Fail(core.MountUnavailable, nil)
 	}

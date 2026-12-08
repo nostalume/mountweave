@@ -22,8 +22,13 @@ import (
 type Member struct {
 	ID, Identity, FailureDomain string
 	Driver                      core.Driver
+	// Namespace is part of the private root binding, including while offline.
+	Namespace core.Namespace
 	// MaxBytes is an additional private-byte cap; zero adds no pool cap.
 	MaxBytes int64
+	// ReclaimOnDelete asserts that ordinary delete on this private root
+	// releases quota even when the Driver lacks explicit permanent removal.
+	ReclaimOnDelete bool
 }
 
 // Options has no inferred layout or memory allowance. MetadataPath must be a
@@ -37,6 +42,8 @@ type Options struct {
 	MaxBufferedBytes                     int64
 	Concurrency                          int
 	Members                              []Member
+	CatalogID                            string
+	CatalogMembers                       [2]string
 }
 
 type Driver struct {
@@ -57,6 +64,7 @@ type Driver struct {
 	closeOnce            sync.Once
 	closeErr             error
 	state                sync.Mutex
+	catalog              sync.Mutex
 	maintenance          sync.Mutex
 	active               map[string]map[string]bool
 	pins                 map[string]int
@@ -68,28 +76,34 @@ type Driver struct {
 // New acquires the metadata writer lock. Only success transfers non-nil member
 // Drivers; on failure the caller still owns all of them. Reopening must preserve
 // member identities and the stored layout. Missing runtime members remain offline.
-func New(opts Options) (*Driver, error) {
-	return openPool(opts, false)
+func New(ctx context.Context, opts Options) (*Driver, error) {
+	return openPool(ctx, opts, false)
 }
 
-// OpenExisting opens saved Pool metadata without creating a database or layout.
-// Missing metadata reports core.NotFound. Successful ownership transfer and
-// layout and member checks follow New.
-func OpenExisting(opts Options) (*Driver, error) {
-	d, err := openPool(opts, true)
+// OpenExisting opens saved Pool metadata or restores its replica log read-only.
+// Missing local and remote metadata reports core.NotFound.
+func OpenExisting(ctx context.Context, opts Options) (*Driver, error) {
+	d, err := openPool(ctx, opts, true)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, core.Fail(core.NotFound, err)
 	}
 	return d, err
 }
 
-func openPool(opts Options, requireExisting bool) (*Driver, error) {
+func openPool(ctx context.Context, opts Options, requireExisting bool) (*Driver, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	n := opts.DataShards + opts.ParityShards
-	if opts.DataShards < 1 || opts.DataShards > 255 || opts.ParityShards < 1 || opts.ParityShards > 255 || n > 256 || n < 2 ||
+	if opts.DataShards < 1 || opts.DataShards > 255 || opts.ParityShards != 1 || n > 256 ||
 		opts.ShardBytes < 1 || opts.ShardBytes > math.MaxInt/n ||
 		opts.MaxBufferedBytes < int64(n)*int64(opts.ShardBytes) ||
 		!filepath.IsAbs(opts.MetadataPath) || opts.LockTimeout < 0 || opts.Concurrency < 0 {
 		return nil, core.Fail(core.InvalidRequest, errors.New("explicit layout, absolute metadata path, and at least one stripe buffer are required"))
+	}
+	if !core.ValidName(opts.CatalogID) || len(opts.CatalogID) > 96 ||
+		!core.ValidName(opts.CatalogMembers[0]) || !core.ValidName(opts.CatalogMembers[1]) || opts.CatalogMembers[0] == opts.CatalogMembers[1] {
+		return nil, core.Fail(core.InvalidRequest, errors.New("pool requires a catalog ID and two independent catalog members"))
 	}
 	if opts.Concurrency == 0 {
 		opts.Concurrency = 1
@@ -98,15 +112,14 @@ func openPool(opts Options, requireExisting bool) (*Driver, error) {
 	d := &Driver{opts: opts, members: make(map[string]*memberRuntime), writes: make(map[string]bool), active: make(map[string]map[string]bool), pins: make(map[string]int), drainCursors: make(map[string]drainState)}
 	identities := make(map[string]bool)
 	for _, m := range opts.Members {
-		if m.MaxBytes < 0 || !core.ValidName(m.ID) || len(m.ID) > 128 || m.Identity == "" || len(m.Identity) > 1024 ||
-			m.FailureDomain == "" || len(m.FailureDomain) > 256 || identities[m.Identity] {
+		if !validMember(m) || identities[m.Identity] {
 			return nil, core.Fail(core.InvalidRequest, errors.New("unique stable member identities and failure domains are required"))
 		}
 		if _, exists := d.members[m.ID]; exists {
 			return nil, core.Fail(core.InvalidRequest, nil)
 		}
 		identities[m.Identity] = true
-		d.members[m.ID] = newMemberRuntime(m.Driver)
+		d.members[m.ID] = newMemberRuntime(m.Driver, m.Namespace, m.ReclaimOnDelete)
 	}
 	var err error
 	d.codec, err = reedsolomon.New(opts.DataShards, opts.ParityShards,
@@ -115,17 +128,40 @@ func openPool(opts Options, requireExisting bool) (*Driver, error) {
 		return nil, err
 	}
 	storage := bolt.Options{Timeout: opts.LockTimeout}
-	if requireExisting {
-		storage.OpenFile = openExistingMetadata
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := max(time.Nanosecond, time.Until(deadline))
+		if storage.Timeout == 0 || remaining < storage.Timeout {
+			storage.Timeout = remaining
+		}
 	}
 	d.db, err = bolt.Open(opts.MetadataPath, 0600, &storage)
 	if err != nil {
 		return nil, err
 	}
-	if err = d.initialize(requireExisting); err != nil {
+	d.life, d.cancel = context.WithCancel(context.Background())
+	if err = ctx.Err(); err == nil {
+		err = d.initialize(requireExisting)
+	}
+	if requireExisting && errors.Is(err, os.ErrNotExist) {
+		err = d.restoreCatalog(ctx)
+	} else if err == nil {
+		err = d.openCatalog(ctx)
+	}
+	err = errors.Join(err, ctx.Err())
+	if err == nil && d.writeErr == nil && d.layout.Version == fullWidthFormat {
+		// The catalog must accept this index before an older writer loses access.
+		d.layout.Version = poolFormat
+		err = d.db.Update(func(tx *bolt.Tx) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return tx.Bucket(configKey).Put(headerKey, encode(d.layout))
+		})
+	}
+	if err != nil {
+		d.cancel()
 		return nil, errors.Join(err, d.db.Close())
 	}
-	d.life, d.cancel = context.WithCancel(context.Background())
 	return d, nil
 }
 
@@ -152,11 +188,11 @@ func (d *Driver) begin(ctx context.Context) (*operation, error) {
 }
 func (o *operation) finish() { o.once.Do(func() { o.stop(); o.cancel(); o.d.wg.Done() }) }
 
-func (d *Driver) reserve(ctx context.Context) error {
+func (d *Driver) reserve(ctx context.Context, width int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	n := int64(d.layout.Data+d.layout.Parity) * int64(d.layout.ShardBytes)
+	n := int64(d.layout.Data+d.layout.Parity) * int64(width)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cleanupErr != nil {
@@ -170,18 +206,22 @@ func (d *Driver) reserve(ctx context.Context) error {
 	d.used += n
 	return nil
 }
-func (d *Driver) release() {
+func (d *Driver) release(width int) {
 	d.mu.Lock()
-	d.used -= int64(d.layout.Data+d.layout.Parity) * int64(d.layout.ShardBytes)
+	d.used -= int64(d.layout.Data+d.layout.Parity) * int64(width)
 	d.mu.Unlock()
 }
-func (d *Driver) buffers() [][]byte {
-	n, size := d.layout.Data+d.layout.Parity, d.layout.ShardBytes
-	data, shards := make([]byte, n*size), make([][]byte, n)
-	for i := range shards {
-		shards[i] = data[i*size : (i+1)*size : (i+1)*size]
-	}
+func (d *Driver) buffers(width int) [][]byte {
+	n := d.layout.Data + d.layout.Parity
+	shards := make([][]byte, n)
+	splitShards(shards, make([]byte, n*width), width)
 	return shards
+}
+
+func splitShards(shards [][]byte, data []byte, width int) {
+	for i := range shards {
+		shards[i] = data[i*width : (i+1)*width : (i+1)*width]
+	}
 }
 func (d *Driver) retain(err error, body io.Closer) {
 	if err == nil {

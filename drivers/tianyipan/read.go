@@ -168,9 +168,8 @@ func (l *listing) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	if n < 1 {
 		return nil, core.Fail(core.InvalidRequest, nil)
 	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(l.life, cancel)
-	defer func() { stop(); cancel() }()
+	call, scope := childscan.PageContext(ctx, l.life)
+	defer scope.End()
 	items, err := l.read(call)
 	if closed := l.life.Err(); closed != nil {
 		return nil, closed

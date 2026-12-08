@@ -403,7 +403,6 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 	if !policy.ContentsOnly {
 		err = removeGroups([]treeDirectory{{at: rootAt, children: []treeEntry{{kind: Directory}}}})
 	}
-	complete = fulfilled(result.Items, "", planned)
 	return result, err
 }
 

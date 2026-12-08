@@ -60,11 +60,8 @@ func (s *listing) next(ctx context.Context) ([]mediaItem, error) {
 }
 
 func (d *Driver) check(ctx context.Context, a core.NativeAddress) error {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	if a.Namespace() != core.TreeNamespace {
 		return core.Fail(core.UnsupportedOperation, nil)
@@ -156,11 +153,8 @@ func (i *iterator) Close() error {
 }
 
 func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOptions) (core.Opened, error) {
-	if err := o.Validate(); err != nil {
+	if err := httpcontent.ValidateUnconditionalStream(o); err != nil {
 		return core.Opened{}, err
-	}
-	if o.Mode != core.StreamRead || o.NoFollow || o.Selection.Version != "" || !o.Selection.When.Empty() {
-		return core.Opened{}, core.Fail(core.UnsupportedOperation, nil)
 	}
 	if err := d.check(ctx, a); err != nil {
 		return core.Opened{}, err

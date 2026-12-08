@@ -15,8 +15,6 @@ import (
 
 	core "github.com/nostalume/mountweave"
 	"github.com/nostalume/mountweave/drivers/local"
-	"github.com/nostalume/mountweave/task"
-	bolt "go.etcd.io/bbolt"
 )
 
 type gatedMember struct {
@@ -32,7 +30,7 @@ func (m *gatedMember) Open(ctx context.Context, pAddress core.NativeAddress, opt
 	p := pAddress.Value()
 
 	o, err := m.memberFixture.Open(ctx, core.NativePath(p), options)
-	if o.Body != nil && m.reads.Add(1) == 1 {
+	if o.Body != nil && !catalogFixturePath(p) && m.reads.Add(1) == 1 {
 		o.Body = &gatedBody{ReadCloser: o.Body, ctx: ctx, member: m}
 	}
 	return o, err
@@ -78,10 +76,10 @@ func TestMemberReconnectionWaitsForBodyAcknowledgement(t *testing.T) {
 		}
 	})
 	content := []byte("member handoff preserves the logical file")
-	if _, err := c.Write(ctx, "user", core.Path("/pool/file"), bytes.NewReader(content), nil); err != nil {
+	if _, err := c.Write(ctx, "user", core.Key("/pool", "file"), bytes.NewReader(content), nil); err != nil {
 		t.Fatal(err)
 	}
-	opened, err := c.Open(ctx, "user", core.Path("/pool/file"), core.OpenOptions{})
+	opened, err := c.Open(ctx, "user", core.Key("/pool", "file"), core.OpenOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,11 +152,11 @@ func TestRepairAndDurableMaintenanceResume(t *testing.T) {
 	ctx := context.Background()
 	opts, _, roots := rig(t, 3)
 	d, c := attach(t, opts)
-	content := []byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJK")
-	if _, err := c.Write(ctx, "user", core.Path("/pool/file"), bytes.NewReader(content), nil); err != nil {
+	content := []byte("0123456789abcdefghijklmnopqrstuvwxy")
+	if _, err := c.Write(ctx, "user", core.Key("/pool", "file"), bytes.NewReader(content), nil); err != nil {
 		t.Fatal(err)
 	}
-	f, err := d.file("/file")
+	f, err := d.file("file")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +167,7 @@ func TestRepairAndDurableMaintenanceResume(t *testing.T) {
 		}
 		r := s.Shards[slot]
 		p := filepath.Join(roots[int(r.Member[0]-'A')], r.Path[1:])
-		if index == 1 {
+		if index != 0 {
 			err = os.WriteFile(p, []byte("corrupt!"), 0600)
 		} else {
 			err = os.Remove(p)
@@ -188,31 +186,12 @@ func TestRepairAndDurableMaintenanceResume(t *testing.T) {
 	if _, err := d.PlanMaintenance(ctx, "repair-1", MaintenanceRequest{Kind: CollectWork}); core.CodeOf(err) != core.AlreadyExists {
 		t.Fatal(err)
 	}
-	// Simulate the former metadata shape. Reads project a stable generation;
-	// actual execution extends the record without discarding the old scan.
-	d.state.Lock()
-	legacyErr := d.update(func(tx *bolt.Tx) error {
-		r, e := d.maintenanceRecord(tx, "repair-1")
-		if e != nil {
-			return e
-		}
-		r.Version = 1
-		r.Generation = ""
-		return tx.Bucket(jobsKey).Put([]byte(r.ID), encode(r))
-	})
-	d.state.Unlock()
-	if legacyErr != nil {
-		t.Fatal(legacyErr)
-	}
-	legacy, err := d.MaintenanceStatus(ctx, "repair-1")
-	if err != nil || legacy.Generation == "" {
-		t.Fatal(legacy, err)
+	planned, err := d.MaintenanceStatus(ctx, "repair-1")
+	if err != nil || planned.Generation == "" {
+		t.Fatal(planned, err)
 	}
 	job, err := d.RunMaintenance(ctx, "repair-1", 1)
-	if job.Generation != legacy.Generation {
-		t.Fatal("execution replaced legacy identity")
-	}
-	if err != nil || job.Last.Changed != 1 || job.Done {
+	if err != nil || job.Generation != planned.Generation || job.Last.Changed != 1 || job.Done {
 		t.Fatal(job, err)
 	}
 	if _, err := d.PlanMaintenance(ctx, "abandoned", request); err != nil {
@@ -242,28 +221,21 @@ func TestRepairAndDurableMaintenanceResume(t *testing.T) {
 	if status, err := d.MaintenanceStatus(ctx, "repair-1"); err != nil || status != jobs[0] {
 		t.Fatal(status, err)
 	}
-	queue, err := task.New(task.Options{Concurrency: 1, Capacity: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer queue.Close(ctx)
-	changed := 0
-	handle, err := queue.Submit(ctx, task.Work{Run: func(ctx context.Context, report func(any)) (any, error) {
-		for {
-			job, err := d.RunMaintenance(ctx, "repair-1", 1)
-			changed += job.Last.Changed
-			report(job)
-			if err != nil || job.Done {
-				return job, err
-			}
+	changed, repairedBytes := 0, int64(0)
+	for i := 0; i < 8 && !job.Done; i++ {
+		job, err = d.RunMaintenance(ctx, "repair-1", 1)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}})
-	if err != nil {
-		t.Fatal(err)
+		changed += job.Last.Changed
+		repairedBytes += job.Last.Bytes
 	}
-	snapshot, err := handle.Wait(ctx)
-	if err != nil || snapshot.Err != nil || changed != 2 {
-		t.Fatal(snapshot, err, changed)
+	if !job.Done || changed != 2 || repairedBytes != 10 {
+		t.Fatal(job, changed, repairedBytes)
+	}
+	parity, err := d.stripe(f, 1)
+	if err != nil || parity.Shards[2].Attempt == 0 {
+		t.Fatal("corrupt parity was not replaced", parity, err)
 	}
 	if got, err := read(t, c, "/pool/file", nil); err != nil || !bytes.Equal(got, content) {
 		t.Fatal(err)
@@ -373,39 +345,6 @@ func TestRepairAndDurableMaintenanceResume(t *testing.T) {
 		t.Fatal(jobs, err)
 	}
 
-	// With 1+2 coding, one valid input suffices even when both data and parity
-	// are lost. The Drain fallback and scrub must reconstruct parity as well.
-	parityOpts, parityMembers, parityRoots := rig(t, 3)
-	parityOpts.DataShards, parityOpts.ParityShards = 1, 2
-	parityPool, parityCore := attach(t, parityOpts)
-	if _, err := parityCore.Write(ctx, "user", core.Path("/pool/file"), bytes.NewBufferString("parity"), nil); err != nil {
-		t.Fatal(err)
-	}
-	pf, err := parityPool.file("/file")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ps, err := parityPool.stripe(pf, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parityMembers[0].mu.Lock()
-	parityMembers[0].offline = true
-	parityMembers[0].mu.Unlock()
-	bad := ps.Shards[1]
-	if err := os.WriteFile(filepath.Join(parityRoots[int(bad.Member[0]-'A')], bad.Path[1:]), []byte("corrupt!"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	addLocal(t, parityPool, "D")
-	if result, err := parityPool.Drain(ctx, "A", 4); err != nil || result.Changed != 1 || result.More {
-		t.Fatal(result, err)
-	}
-	if result, err := parityPool.Repair(ctx, 4); err != nil || result.Changed != 1 || result.More {
-		t.Fatal(result, err)
-	}
-	if got, err := read(t, parityCore, "/pool/file", nil); err != nil || string(got) != "parity" {
-		t.Fatal(string(got), err)
-	}
 }
 
 // This resolver is valid only after the test has waited for its local writer
@@ -431,13 +370,13 @@ func (m *settledLocal) ResolveUpload(ctx context.Context, intent PrivateUpload) 
 	}
 	return core.Change{Effect: core.Applied}, m.resolutionErr
 }
-func (m *settledLocal) Remove(ctx context.Context, pAddress core.NativeAddress, _ ...core.RemoveOptions) (core.Change, error) {
+func (m *settledLocal) RemoveWithDisposition(ctx context.Context, pAddress core.NativeAddress, options core.RemoveOptions) (core.Change, error) {
 	if pAddress.Namespace() != core.TreeNamespace {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
 	}
 	p := pAddress.Value()
 
-	change, err := m.Driver.Remove(ctx, core.NativePath(p))
+	change, err := m.Driver.RemoveWithDisposition(ctx, core.NativePath(p), options)
 	if err == nil && m.lostDelete != nil && m.lostDelete.CompareAndSwap(false, true) {
 		return core.Change{}, core.Fail(core.UpstreamTimeout, nil)
 	}
@@ -472,7 +411,7 @@ func TestPoolRecoveryAfterProcessExit(t *testing.T) {
 		}
 		crash("upload", 47)
 	}
-	opts := Options{MetadataPath: filepath.Join(base, "pool.db"), LockTimeout: time.Second, DataShards: 2, ParityShards: 1, ShardBytes: 8, MaxBufferedBytes: 48, Concurrency: 1}
+	opts := Options{MetadataPath: filepath.Join(base, "pool.db"), CatalogID: "fixture", CatalogMembers: [2]string{"B", "C"}, LockTimeout: time.Second, DataShards: 2, ParityShards: 1, ShardBytes: 8, MaxBufferedBytes: 48, Concurrency: 1}
 	for _, id := range []string{"A", "B", "C"} {
 		native, err := local.New(filepath.Join(base, id))
 		if err != nil {
@@ -482,12 +421,12 @@ func TestPoolRecoveryAfterProcessExit(t *testing.T) {
 	}
 	content := []byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJK")
 	if child {
-		d, err := New(opts)
+		d, err := New(context.Background(), opts)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if os.Getenv("MOUNTWEAVE_POOL_CRASH_MODE") == "repair" {
-			f, err := d.file("/committed")
+			f, err := d.file("committed")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -520,7 +459,7 @@ func TestPoolRecoveryAfterProcessExit(t *testing.T) {
 			d.RunMaintenance(ctx, "repair-crash", 1)
 			t.Fatal("repair crash hook not reached")
 		}
-		if _, err := d.Create(ctx, core.NativePath("/committed"), bytes.NewReader(content), nil); err != nil {
+		if _, err := d.Create(ctx, core.NativeKey("committed"), bytes.NewReader(content), nil); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := d.PlanMaintenance(ctx, "gc", MaintenanceRequest{Kind: CollectWork}); err != nil {
@@ -534,14 +473,14 @@ func TestPoolRecoveryAfterProcessExit(t *testing.T) {
 			os.Exit(47) // Real process exit after native creation, before its receipt.
 			return core.Change{}, nil
 		}
-		d.Create(ctx, core.NativePath("/interrupted"), bytes.NewBufferString("uncommitted"), nil)
+		d.Create(ctx, core.NativeKey("interrupted"), bytes.NewBufferString("uncommitted"), nil)
 		t.Fatal("crash hook not reached")
 	}
 	d, c := attach(t, opts)
 	if got, err := read(t, c, "/pool/committed", nil); err != nil || !bytes.Equal(got, content) {
 		t.Fatal(err)
 	}
-	if _, err := c.Stat(ctx, "user", core.Path("/pool/interrupted")); core.CodeOf(err) != core.NotFound {
+	if _, err := c.Stat(ctx, "user", core.Key("/pool", "interrupted")); core.CodeOf(err) != core.NotFound {
 		t.Fatal(err)
 	}
 	if result, err := d.RunMaintenance(ctx, "gc", 100); !errors.Is(err, ErrUncertain) || result.Done {

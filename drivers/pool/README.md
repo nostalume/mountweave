@@ -1,16 +1,20 @@
-# Erasure-coded storage pool
+# Erasure-coded object pool
 
-An independent, optional Go module providing one logical filesystem over private
-member Drivers. The core, HTTP adapter, and generic task runtime do not import
-this module. Encoding and bbolt dependencies stay here.
+Pool is an optional Driver module. It exposes exact keys through Core. S3
+can export these keys directly, and WebDAV can project slash-delimited
+collections from the same key prefix. Private member Drivers provide the shard storage. The host
+owns their credentials and lifecycle.
 
-## Construct and mount
+## Open a pool
 
-Prepare exclusively owned members, then provide explicit options:
+Give each member a private root, stable identity and failure domain. Supply
+the ordered IDs of two members in distinct domains for catalog replicas.
 
-```go
-storage, err := pool.New(pool.Options{
+~~~go
+opts := pool.Options{
     MetadataPath:     privateMetadataPath,
+    CatalogID:        "archive",
+    CatalogMembers:   [2]string{"a", "b"},
     LockTimeout:      time.Second,
     DataShards:       2,
     ParityShards:     1,
@@ -21,70 +25,26 @@ storage, err := pool.New(pool.Options{
         {ID: "b", Identity: "account-b/root", FailureDomain: "account-b", Driver: b},
         {ID: "c", Identity: "account-c/root", FailureDomain: "account-c", Driver: c},
     },
-})
-if err != nil {
-    return err // The caller still owns a, b, and c.
 }
-if _, err := files.Install("/pool", storage); err != nil {
-    return errors.Join(err, storage.Close())
-}
-```
+storage, err := pool.New(ctx, opts)
+~~~
 
-These numbers illustrate configuration, not default allowances. `Concurrency`
-defaults to one and bounds per-operation member I/O; encoding uses one worker.
-The metadata parent must exist on a supported local filesystem. Keep metadata
-and member roots private and stable; do not expose member objects independently.
-Identity/failure-domain strings are host assertions without credentials. Aliases
-of one account/root cannot provide independent capacity or redundancy.
+Use New for explicitly provisioning the pool and OpenExisting for ordinary
+opens. Only success transfers member ownership. On success install the
+Driver through Core. The metadata parent must exist on a supported local
+filesystem. A bbolt lock protects one local owner. Operate with one writer
+across machines. Keep the Pool ID, replica member order, member configuration
+and access to the same member roots for recovery.
 
-`New` acquires the bbolt writer lock; `LockTimeout` zero waits without a timeout.
-Only success transfers member ownership. Credentials remain with native Drivers
-and their existing refresh owners. Reopen with matching stored layout/identities;
-omitted or nil Drivers are offline and read-only members can serve old data.
-Stored quota/placement policy is preserved on reopen. `Member.MaxBytes` supplies
-the initial private-byte cap; use `ConfigureMember` to change existing policy.
+Pool stores exact, non-empty keys. Use Core Key and Keys for reads and
+prefix/delimiter enumeration. For example, keys a, a/b, a//b and a/ can all
+coexist. Use Create for exclusive upload and Publish for atomic replacement.
+Successful publication follows complete input and acknowledgements from
+all required shard placements and both catalog replicas. Open pins one
+generation until Close. Write and delete conditions compare its strong
+validator within the serialized publication boundary. Remove unlinks the key.
+Collect releases the abandoned physical data after outstanding readers close.
 
-## File API
-
-Pool implements the existing `Driver`, `DirectoryMaker`, `FileCreator`,
-`FilePublisher`, `Remover`, `Relocator`, and `DirectoryReader` capabilities.
-Directory scopes also implement `ChildRemover`. Use ordinary Core APIs:
-
-```go
-files.Mkdir(ctx, principal, core.Path("/pool/videos"))
-files.Write(ctx, principal, core.Path("/pool/videos/movie"), input, length)
-files.Write(ctx, principal, core.Path("/pool/videos/movie"), input, length,
-    core.WriteOptions{Policy: core.Publish()})
-files.Move(ctx, principal, core.Path("/pool/videos"), core.Path("/pool/archive"))
-```
-
-`CopyTree`, `RemoveTree`, batches, and directory-merge options reuse their existing
-Core implementation and budgets. There is no alternate Pool file API or HTTP
-route. File authorization remains in Core; native management belongs to the host.
-
-Directories and files have stable IDs, with names indexed by parent directory
-ID. A move changes metadata, not file bytes or descendant path keys. Scope reads
-remain bound to their directory across rename. Create refuses existing targets;
-Publish creates or replaces a regular file only after complete input and full
-redundancy. It captures its parent ID before reading input, preserving that parent
-across rename and refusing publication into a deleted/recreated parent.
-
-An open pins its immutable content generation. BoundRead returns File with
-PinnedVersion strength, reusing that same pin and stripe decoder. ReadAt EOF and
-call cancellation do not unpin; Close does. Every ReadAt returns its shared stripe
-window credit before returning, so an idle File retains metadata/pin only.
-Separate small calls can refetch stripes; sequential Body retains its original
-streaming window and fast path. Replacement atomically switches
-the name to a new generation; deletion unlinks the name. Both leave old readers
-usable until Close. Logical success does not claim physical garbage collection.
-Remove is nonrecursive and refuses nonempty directories. Explicit permanent
-removal uses the same transaction. Pool has no recycle bin. Move does not overwrite.
-File evidence uses the immutable generation as a strong validator in the
-`pool-generation` domain. Publish, Remove and Move compare the selected conditions
-inside the same manifest transaction as their effects; finite sets and paired
-positive/negative tests need no extra native query. Open compares and pins that
-same generation. An explicit Version selects only the currently named generation;
-it does not expose arbitrary retained garbage through a historical lookup API.
 
 ## Members, capacity, and maintenance
 
@@ -97,7 +57,7 @@ it does not expose arbitrary retained garbage through a historical lookup API.
 | `Drain(ctx, id, maxRecords)` | Stop new placement and copy/verify bounded existing shards to eligible members |
 | `Collect(ctx, maxRecords)` | Reclaim proven unused private objects and release their reservations |
 | `Repair(ctx, maxRecords)` | Verify committed stripes and reconstruct/verify missing or corrupt data/parity shards |
-| `RemoveMember(ctx, id)` | Require draining and zero reservations, retain an identity tombstone, then close the owned instance once |
+| `RemoveMember(ctx, id)` | Require a non-catalog member with draining and zero reservations, retain an identity tombstone, close the instance once |
 
 Any AddMember result other than Applied leaves its Driver with the caller.
 Metadata confirmation failure freezes writes; retry/query cannot silently adopt
@@ -120,12 +80,12 @@ non-nil Driver returned by build transfers even with an error and is then closed
 failed cleanup remains owned. Cancellation does not forcibly interrupt native
 Close or a blocked build callback. Native refresh/retry policy stays in the member.
 
-MaxBytes zero adds no Pool cap; it does not assert unlimited provider capacity.
-Positive limits count padded private shard bytes, including pending/uncertain
-uploads and old generations, not provider physical blocks or other applications.
-Reservations are atomic with durable intents before native I/O. Placement favors
-less-charged eligible members while separating failure domains; it does not infer
-unknown account quotas. Shrinking a limit preserves existing content/reservations
+Zero MaxBytes leaves member capacity unknown to the Pool. Positive limits count
+stored shard bytes, including padding, pending uploads and old generations.
+Allow separately for catalog objects, provider versions and other applications.
+Reservations are atomic with durable intents before native I/O. Placement ranks
+separate failure domains by known remaining whole-shard slots. Uncapped members
+remain eligible. Shrinking a limit preserves existing content/reservations
 and can stop additional placement. New membership does not alter old manifests
 or coding parameters, nor start an implicit whole-pool rebalance.
 
@@ -150,9 +110,12 @@ Insufficient valid inputs or destination capacity fails without discarding the
 old manifest. Repair never publishes a partially received user file.
 RemoveMember verifies zero reservations rather than trusting a completed scan.
 
-Collect requires confirmed upload effects and no active upload/old reader. It
-uses native Remover receipts for immutable, never-reused private keys. A missing
-confirmed object is already reclaimed; lost delete confirmation can be retried.
+Collect requires confirmed upload effects and no active upload or old reader.
+It uses explicit permanent removal for immutable, never-reused private keys.
+Set `Member.ReclaimOnDelete` only after verifying that deletion in the member's
+private root releases quota. This permits guarded private or ordinary removal
+where appropriate. A missing object may confirm reclamation after an admitted
+delete. Members without an admitted removal contract keep their reservations.
 For Unknown/Incomplete uploads, Collect optionally calls the member's
 `UploadResolver.ResolveUpload(ctx, PrivateUpload{Path, Size, SHA256})`. Applied
 must prove exact complete content and terminal creation; Unchanged must prove
@@ -206,9 +169,7 @@ credentials, bodies or a second Pool scheduler.
 an immutable `Generation`; optional `MaintenanceOptions{ExpectedGeneration: ...}`
 on RunMaintenance/ForgetMaintenance rejects an old command after ID reuse inside
 the original maintenance owner. Ordinary calls retain their syntax; method value
-types now include a variadic options parameter. Legacy records obtain a stable
-reference without query-time writes, preserving checkpoints; later execution
-saves the extended record. New intents receive random generations.
+types include a variadic options parameter. New intents receive random generations.
 
 The optional `drivers/pool/delivery` package registers maintenance in
 `httpapi.Options.JobSources` with `delivery.Jobs(delivery.Options{Scope, Resolve,
@@ -219,49 +180,39 @@ forget takes id/generation. Both share the existing TaskKind for synchronous
 `/api/v1/jobs/actions` or queued `/api/v1/tasks` execution. The base Pool package
 does not import HTTP; no new module, runtime or metadata database is required.
 
-## Format, buffers, and recovery
+## Publication, memory and recovery
 
-The format uses systematic Vandermonde GF(256) Reed-Solomon with explicit positive
-data/parity counts totaling at most 256. Each stripe holds DataShards*ShardBytes
-logical bytes; tail padding stays private. Manifests record exact length, codec,
-membership revision, ordered locations, SHA-256 hashes, attempts and receipts.
-Normal EOF, declared length and all configured Applied receipts precede name
-publication. Original uncertain receipts survive spare placement. Reads validate
-needed shards before output and reconstruct on failure; insufficient verified
-shards produce an error after any emitted prefix. Healthy Range reads fetch only
-relevant data shards, with whole-shard checksum amplification.
+Systematic Reed–Solomon uses whole-shard SHA-256 validation. Healthy range
+reads fetch intersecting data shards. Degraded reads reconstruct from verified
+shards. Full stripes use the configured shard width. New final stripes use
+equal shorter shards when possible, padding only to a multiple of DataShards.
+Reads and known-length small writes reserve the required width from
+MaxBufferedBytes. Streaming writes and maintenance can reserve a full stripe.
+Catalog and SDK memory have separate costs.
+Insufficient budget fails before waiting on a reader that may hold the same
+pool's buffers. Use at least two stripe windows for a same-pool copy.
 
-Shared MaxBufferedBytes counts payload buffers, excluding metadata/DB mappings,
-encoding matrices and SDK storage. Buffered reads, writes, drains and repairs reserve
-(DataShards+ParityShards)*ShardBytes; admission refuses CapacityExceeded instead
-of waiting on a borrowed Reader that may require the same budget. Same-pool Copy
-needs reader and writer space. Close every Body/scope. A failed native Body.Close
-retains ownership and stops new buffered I/O; metadata/backup stay available.
-Failed member retirement keeps that member unavailable and prevents its replacement.
+The catalog records objects, placements and membership as immutable
+hash-linked changes. A small primary receipt proves the append reached both
+catalog roots before primary-only recovery can see it. Exclusive creates and
+exact readback resolve a repeated append using the persisted record. Each
+record is limited to 16 MiB. An unconfirmed append retains its local intent
+and pauses mutation until reopen confirms both replicas. One intact catalog
+replica can supply a lost local index.
+Stop the previous owner and open with the same options and a fresh metadata
+path. Cold recovery opens read-only while private attempts and replica state
+remain unreconciled. Keep the recovered data accessible through Core or a read-only export.
 
-Metadata uses synchronized bbolt transactions and one local writer instance;
-filesystem/hardware durability belongs to the host. Format one is imported into
-format two atomically, preserving content and deriving conservative usage from
-its original receipts. `Backup(ctx, writer)` streams a consistent snapshot; the
-host durably saves output and separately preserves member objects/credentials.
-Slow output can delay database growth; do not write a backup into the same Pool.
-There is no implicit periodic repair or persistent scheduler: the host resumes
-maintenance IDs through the existing runtime. Logical name publication is one
-database transaction; reopening reads its committed result. An interrupted user
-stream is garbage, not automatically resumed or published. This is not an
-exactly-once retry promise for arbitrary client writes without a correlation ID.
-`Close` cancels, waits for actual acknowledgement, then closes owned members and
-metadata, preserving cleanup failures.
+Backup streams a consistent bbolt snapshot with local maintenance and
+in-flight records. Store it outside this Pool. A format 3 index upgrades to
+format 4 after its catalog opens for writing. Existing full-width shards
+remain readable. Opening from the remote catalog accepts format 3 genesis
+records and keeps the index read-only. Use a format 4 binary with any updated
+pool. Formats 1 and 2 require the older binary to export their data to a new
+pool. Keep the old database and roots until logical contents have been copied
+and verified.
 
-## Verification
-
-Run `go test ./...` in this module. Nine synthesis scenarios reuse disposable Local
-members with quotas/faults: distribution/Range, restore, partial effects, cleanup,
-full file management, pinned generations, expansion/drain, schema import, parent
-competition, cancellation and concurrent quota admission. Recovery coverage adds
-member/body handoff, data/parity repair, durable pass continuation and a real child
-process exit between native upload and metadata receipt, followed by a lost delete
-acknowledgement, and another exit after a repair upload but before placement commit.
-The local resolver fixture uses the acknowledged process exit as
-its no-late-writer proof; it establishes no equivalent remote-provider guarantee.
-No live account or disk power-loss test is used.
+Run go test ./... within this module. Disposable Local fixtures exercise
+exact keys, pinned reads, canceled writes, failure-domain recovery, replica
+publication and resumption, and maintenance. Check provider quotas,
+independence and readback separately before relying on real accounts.

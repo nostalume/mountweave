@@ -76,6 +76,21 @@ func (h *Handler) manage(w http.ResponseWriter, r *http.Request, p core.Principa
 			fail(w, 403, "protected-root")
 			return
 		}
+		if h.options.Root.IsPrefix() {
+			if strings.HasSuffix(r.URL.Path, "/") {
+				h.failure(w, r, core.Fail(core.UnsupportedOperation, nil))
+				return
+			}
+			_, err := h.files.Remove(r.Context(), p, source, core.RemoveOptions{
+				When: conditions.When, Target: core.RemoveNonDirectory, KeyConstraint: &core.KeyConstraint{Root: h.options.Root.Value()},
+			})
+			if err != nil {
+				h.failure(w, r, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		result, err := h.files.RemoveTree(r.Context(), p, source, h.options.Tree, core.DirectoryRemoveOptions{Scope: core.Subtree, When: conditions.When})
 		h.treeResponse(w, r, source, source, result, err, false)
 		return
@@ -144,7 +159,11 @@ func (h *Handler) href(a core.Address, relative string, directory bool) string {
 	if relative != "/" {
 		p = strings.TrimSuffix(p, "/") + relative
 	}
-	p = strings.TrimPrefix(p, strings.TrimSuffix(h.options.Root.Value(), "/"))
+	if h.options.Root.IsPrefix() {
+		p = "/" + strings.TrimPrefix(p, h.options.Root.Value())
+	} else {
+		p = strings.TrimPrefix(p, strings.TrimSuffix(h.options.Root.Value(), "/"))
+	}
 	p = strings.TrimSuffix(h.options.Prefix, "/") + p
 	if p == "" {
 		p = "/"

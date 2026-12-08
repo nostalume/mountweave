@@ -214,11 +214,14 @@ func (i *ucListing) next(ctx context.Context) ([]ucFile, error) {
 	}
 	files := make([]ucFile, 0, len(reply.Items))
 	for _, item := range reply.Items {
-		if _, duplicate := i.seen[item.ID]; duplicate {
-			return nil, core.Fail(core.InvalidUpstreamResponse, nil)
-		}
 		file, err := item.file(i.parent)
+		if _, duplicate := i.seen[item.ID]; duplicate {
+			err = core.Fail(core.InvalidUpstreamResponse, nil)
+		}
 		if err != nil {
+			for _, added := range files {
+				delete(i.seen, added.id)
+			}
 			return nil, err
 		}
 		i.seen[item.ID] = struct{}{}

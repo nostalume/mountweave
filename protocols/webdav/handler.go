@@ -1,4 +1,4 @@
-// Package webdav exposes bounded tree file workflows through an HTTP handler.
+// Package webdav exposes bounded tree and object views through an HTTP handler.
 // The host owns authentication and the server. All file effects enter Core.
 // This basic endpoint does not advertise a WebDAV compliance class or locking.
 //
@@ -37,6 +37,9 @@ type Limits struct {
 type Options struct {
 	Prefix string
 	Root   core.Address
+	// ProjectedWrite permits file changes and MKCOL when the host has checked
+	// that this key view can enforce its constraints at commit.
+	ProjectedWrite bool
 	// Authenticate writes its own challenge/response on failure and returns false.
 	Authenticate func(http.ResponseWriter, *http.Request) (core.Principal, bool)
 	CursorTTL    time.Duration
@@ -79,8 +82,10 @@ func New(files *core.Core, options Options) (*Handler, error) {
 	if prefix == "" {
 		prefix = "/"
 	}
-	if files == nil || options.Authenticate == nil || options.Root.Namespace() != core.TreeNamespace ||
-		core.ValidatePath(options.Root.Value()) != nil || options.Prefix == "" || core.ValidatePath(prefix) != nil ||
+	root := options.Root
+	if files == nil || options.Authenticate == nil || root.Validate() != nil ||
+		(root.Namespace() == core.KeyNamespace && (!root.IsPrefix() || root.Value() != "" && !strings.HasSuffix(root.Value(), "/"))) ||
+		options.Prefix == "" || core.ValidatePath(prefix) != nil ||
 		options.CursorTTL <= 0 || options.Limits.XMLBytes <= 0 || options.Limits.ListEntries <= 0 || options.Limits.ListNameBytes <= 0 {
 		return nil, core.Fail(core.InvalidRequest, nil)
 	}
@@ -92,6 +97,16 @@ func New(files *core.Core, options Options) (*Handler, error) {
 }
 
 const methods = "OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, COPY, MOVE, DELETE"
+
+func (h *Handler) allowedMethods() string {
+	if !h.options.Root.IsPrefix() {
+		return methods
+	}
+	if h.options.ProjectedWrite {
+		return "OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE"
+	}
+	return "OPTIONS, PROPFIND, GET, HEAD"
+}
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p, ok := h.options.Authenticate(w, r)
@@ -108,15 +123,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	allow := h.allowedMethods()
+	if h.options.Root.IsPrefix() && !allowsMethod(allow, r.Method) {
+		w.Header().Set("Allow", allow)
+		fail(w, http.StatusMethodNotAllowed, "unsupported-method")
+		return
+	}
 	switch r.Method {
 	case "OPTIONS":
-		w.Header().Set("Allow", methods)
+		w.Header().Set("Allow", allow)
 		w.WriteHeader(http.StatusNoContent)
 	case "PROPFIND":
 		h.propfind(w, r, p, a)
 	case http.MethodGet, http.MethodHead:
 		h.read(w, r, p, a)
 	case http.MethodPut:
+		if h.options.Root.IsPrefix() && (a.IsPrefix() || strings.HasSuffix(r.URL.Path, "/")) {
+			h.failure(w, r, core.Fail(core.NotFile, nil))
+			return
+		}
 		h.put(w, r, p, a)
 	case "COPY", "MOVE", http.MethodDelete:
 		h.manage(w, r, p, a)
@@ -134,8 +159,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusUnsupportedMediaType, "unsupported-body")
 			return
 		}
-		_, err = h.files.Mkdir(r.Context(), p, a)
-		if core.CodeOf(err) == core.AlreadyExists && err != nil {
+		if h.options.Root.IsPrefix() {
+			if a.IsPrefix() {
+				fail(w, http.StatusMethodNotAllowed, "already-exists")
+				return
+			}
+			zero := int64(0)
+			marker := core.Key(a.Space(), a.Value()+"/")
+			_, err = h.files.Write(r.Context(), p, marker, http.NoBody, &zero, core.WriteOptions{
+				Policy: core.Publish(core.IfAbsent()), KeyConstraint: &core.KeyConstraint{Root: h.options.Root.Value()},
+			})
+		} else {
+			_, err = h.files.Mkdir(r.Context(), p, a)
+		}
+		if core.CodeOf(err) == core.AlreadyExists || h.options.Root.IsPrefix() && core.CodeOf(err) == core.PreconditionFailed {
 			fail(w, http.StatusMethodNotAllowed, "already-exists")
 			return
 		}
@@ -170,6 +207,9 @@ func (h *Handler) address(u *url.URL) (core.Address, error) {
 	p = strings.TrimSuffix(p, "/")
 	if err := core.ValidatePath(p); err != nil {
 		return core.Address{}, err
+	}
+	if h.options.Root.IsPrefix() {
+		return core.Key(h.options.Root.Space(), h.options.Root.Value()+p[1:]), nil
 	}
 	root := strings.TrimSuffix(h.options.Root.Value(), "/")
 	return core.Path(root + p), nil
@@ -226,7 +266,11 @@ func (h *Handler) put(w http.ResponseWriter, r *http.Request, p core.Principal, 
 			return
 		}
 	}
-	change, err := h.files.Write(r.Context(), p, a, input, length, core.WriteOptions{Policy: core.Publish(when), ObserveTarget: true})
+	write := core.WriteOptions{Policy: core.Publish(when), ObserveTarget: true}
+	if h.options.Root.IsPrefix() {
+		write.KeyConstraint = &core.KeyConstraint{Root: h.options.Root.Value()}
+	}
+	change, err := h.files.Write(r.Context(), p, a, input, length, write)
 	if replay != nil && change.Effect == core.Unchanged && core.CodeOf(err) == core.PreconditionFailed {
 		if err := h.confirmPut(r.Context(), p, a, replay, length); err != nil {
 			h.failure(w, r, err)
@@ -256,13 +300,39 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request, p core.Principal,
 		h.failure(w, r, parseErr)
 		return
 	}
-	if r.Method == http.MethodHead {
-		entry, err := h.files.Inspect(r.Context(), p, core.ReadAction, a, core.ReadSelection{When: conditions.When})
+	var wanted *core.Range
+	var err error
+	// If-Range uses the permitted full-representation fallback until conditional
+	// native reading is available; there is no racy metadata preflight.
+	if r.Method != http.MethodHead && len(r.Header.Values("If-Range")) == 0 {
+		wanted, err = httpwire.ParseRange(r.Header)
 		if err != nil {
 			h.failure(w, r, err)
 			return
 		}
-		if entry.Kind != core.File {
+	}
+	ctx := r.Context()
+	projected := h.options.Root.IsPrefix()
+	if projected {
+		ctx, err = h.viewContext(ctx, a)
+		if err != nil {
+			h.failure(w, r, err)
+			return
+		}
+	}
+	if r.Method == http.MethodHead {
+		selection := core.ReadSelection{When: conditions.When}
+		var entry core.Entry
+		if projected {
+			entry, err = h.keyEntry(ctx, p, a, core.ReadAction, selection)
+		} else {
+			entry, err = h.files.Inspect(ctx, p, core.ReadAction, a, selection)
+		}
+		if err != nil {
+			h.failure(w, r, err)
+			return
+		}
+		if entry.Kind != core.File || projected && strings.HasSuffix(r.URL.Path, "/") {
 			fail(w, 405, "not-file")
 			return
 		}
@@ -270,18 +340,18 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request, p core.Principal,
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	var wanted *core.Range
-	var err error
-	// If-Range uses the permitted full-representation fallback until conditional
-	// native reading is available; there is no racy metadata preflight.
-	if len(r.Header.Values("If-Range")) == 0 {
-		wanted, err = httpwire.ParseRange(r.Header)
+	if projected {
+		entry, err := h.keyEntry(ctx, p, a, core.ReadAction, core.ReadSelection{})
+		if err != nil {
+			h.failure(w, r, err)
+			return
+		}
+		if entry.Kind != core.File || strings.HasSuffix(r.URL.Path, "/") {
+			fail(w, http.StatusMethodNotAllowed, "not-file")
+			return
+		}
 	}
-	if err != nil {
-		h.failure(w, r, err)
-		return
-	}
-	opened, err := h.files.Open(r.Context(), p, a, core.OpenOptions{Range: wanted, Selection: core.ReadSelection{When: conditions.When}})
+	opened, err := h.files.Open(ctx, p, a, core.OpenOptions{Range: wanted, Selection: core.ReadSelection{When: conditions.When}})
 	if err != nil {
 		h.failure(w, r, err)
 		return
@@ -350,17 +420,24 @@ func (h *Handler) entries(ctx context.Context, p core.Principal, root core.Entry
 	if err = add(root); err != nil || !children || root.Kind != core.Directory {
 		return
 	}
+	query := core.Children(root.Address)
+	var seen map[string]bool
+	if root.Address.IsPrefix() {
+		prefix := root.Address.Value()
+		query = core.Keys(root.Address.Space(), prefix, "/").After(prefix)
+		seen = make(map[string]bool)
+	}
 	cursor := ""
 	defer func() {
 		if cursor != "" {
-			cleanupErr := h.files.ReleaseCursor(ctx, p, cursor)
+			cleanupErr := h.files.ReleaseCursor(context.WithoutCancel(ctx), p, cursor)
 			if core.CodeOf(cleanupErr) != core.CursorUnavailable {
 				err = errors.Join(err, cleanupErr)
 			}
 		}
 	}()
 	for {
-		page, listErr := h.files.List(ctx, p, core.ListRequest{Query: core.Children(root.Address), Limit: min(core.MaxPage, h.options.Limits.ListEntries), Cursor: cursor, CursorTTL: h.options.CursorTTL})
+		page, listErr := h.files.List(ctx, p, core.ListRequest{Query: query, Limit: min(core.MaxPage, h.options.Limits.ListEntries), Cursor: cursor, CursorTTL: h.options.CursorTTL})
 		if listErr != nil {
 			return nil, listErr
 		}
@@ -369,6 +446,26 @@ func (h *Handler) entries(ctx context.Context, p core.Principal, root core.Entry
 			cursor = *page.NextCursor
 		}
 		for _, e := range page.Items {
+			if seen != nil {
+				e.Name = strings.TrimPrefix(e.Address.Value(), root.Address.Value())
+				if e.Kind == core.PrefixGroup {
+					e.Name = strings.TrimSuffix(e.Name, "/")
+					e.Kind, e.Virtual = core.Directory, true
+					switch e.GroupMarker {
+					case core.GroupMarkerNonempty:
+						return nil, core.Fail(core.PathAmbiguous, nil)
+					case core.GroupMarkerUnknown:
+						e.ModifiedAt, err = h.inspectMarker(ctx, p, e.Address)
+						if err != nil {
+							return nil, err
+						}
+					}
+				}
+				if !core.ValidName(e.Name) || seen[e.Name] {
+					return nil, core.Fail(core.PathAmbiguous, nil)
+				}
+				seen[e.Name] = true
+			}
 			if err = add(e); err != nil {
 				return nil, err
 			}

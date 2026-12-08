@@ -60,7 +60,7 @@ func multipartRoute(r *http.Request, q url.Values) (multipartOperation, error) {
 	return noMultipart, fault(http.StatusBadRequest, "InvalidArgument")
 }
 
-func (h *Handler) serveMultipart(w http.ResponseWriter, r *http.Request, a uploadAccess, address core.Address, op multipartOperation, q url.Values, payload string) {
+func (h *Handler) serveMultipart(w http.ResponseWriter, r *http.Request, a uploadAccess, op multipartOperation, q url.Values, payload string) {
 	m := h.multipart
 	if m == nil {
 		h.fail(w, r, core.Fail(core.UnsupportedOperation, nil), nil)
@@ -72,7 +72,7 @@ func (h *Handler) serveMultipart(w http.ResponseWriter, r *http.Request, a uploa
 	var change *core.Change
 	switch op {
 	case createMultipart:
-		id, createErr := m.create(r.Context(), a, address)
+		id, createErr := m.create(r.Context(), a)
 		if createErr == nil {
 			h.multipartXML(w, r, struct {
 				XMLName               xml.Name `xml:"InitiateMultipartUploadResult"`
@@ -86,14 +86,14 @@ func (h *Handler) serveMultipart(w http.ResponseWriter, r *http.Request, a uploa
 		if numberErr != nil || n < 1 || n > maxPartNumber {
 			err = fault(http.StatusBadRequest, "InvalidArgument", numberErr)
 		} else {
-			err = h.uploadPart(w, r, a, address, n, payload)
+			err = h.uploadPart(w, r, a, n, payload)
 		}
 	case listMultipartParts:
-		err = h.listParts(w, r, a, address, q)
+		err = h.listParts(w, r, a, q)
 	case completeMultipart:
-		change, err = h.completeUpload(w, r, a, address, payload)
+		change, err = h.completeUpload(w, r, a, payload)
 	case abortMultipart:
-		change, err = h.abortUpload(r.Context(), a, address)
+		change, err = h.abortUpload(r.Context(), a)
 		if err == nil {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -104,7 +104,7 @@ func (h *Handler) serveMultipart(w http.ResponseWriter, r *http.Request, a uploa
 	}
 }
 
-func (h *Handler) abortUpload(ctx context.Context, a uploadAccess, address core.Address) (*core.Change, error) {
+func (h *Handler) abortUpload(ctx context.Context, a uploadAccess) (*core.Change, error) {
 	m := h.multipart
 	m.mu.Lock()
 	if m.stops[a.id] {
@@ -155,7 +155,7 @@ func (h *Handler) abortUpload(ctx context.Context, a uploadAccess, address core.
 		return nil, m.clean(ctx, a.id, true, nil)
 	}
 
-	selected, err := m.bound(ctx, record, address)
+	selected, err := m.bound(ctx, record)
 	if err != nil {
 		return nil, err
 	}

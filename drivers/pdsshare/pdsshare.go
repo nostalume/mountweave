@@ -185,11 +185,8 @@ func (d *Driver) credential(ctx context.Context) (string, error) {
 }
 
 func (d *Driver) post(ctx context.Context, route, token string, input, output any) (err error) {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	payload, err := json.Marshal(input)
 	if err != nil {

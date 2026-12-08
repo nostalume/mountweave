@@ -3,9 +3,6 @@ package pool
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 
 	core "github.com/nostalume/mountweave"
@@ -40,20 +37,6 @@ type MaintenanceJob struct {
 // It is neither authorization nor a lease across multiple Pool owners.
 type MaintenanceOptions struct{ ExpectedGeneration string }
 
-func (r *maintenanceRecord) validate() error {
-	if r.Version != 1 && r.Version != 2 {
-		return core.Fail(core.InvalidUpstreamResponse, nil)
-	}
-	if r.Generation == "" {
-		data, _ := json.Marshal(struct {
-			ID      string
-			Request MaintenanceRequest
-		}{r.ID, r.Request})
-		sum := sha256.Sum256(data)
-		r.Generation = "legacy-" + hex.EncodeToString(sum[:])
-	}
-	return nil
-}
 func (r *maintenanceRecord) expect(options []MaintenanceOptions) error {
 	if len(options) > 1 || (len(options) == 1 && options[0].ExpectedGeneration == "") {
 		return core.Fail(core.InvalidRequest, nil)
@@ -65,9 +48,34 @@ func (r *maintenanceRecord) expect(options []MaintenanceOptions) error {
 }
 
 type maintenanceRecord struct {
-	Version int
 	MaintenanceJob
 	Scan drainState
+}
+
+func decodeJob(raw []byte) (job maintenanceRecord, err error) {
+	err = decode(raw, &job)
+	if err == nil && job.Generation == "" {
+		err = core.Fail(core.InvalidUpstreamResponse, nil)
+	}
+	return job, err
+}
+
+func (d *Driver) commitJob(ctx context.Context, run func(*bolt.Tx) error) (core.Change, error) {
+	effect := core.Unchanged
+	err := d.update(func(tx *bolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := run(tx); err != nil {
+			return err
+		}
+		effect = core.Unknown
+		return nil
+	})
+	if err == nil {
+		effect = core.Applied
+	}
+	return core.Change{Effect: effect}, errors.Join(err, ctx.Err())
 }
 
 // PlanMaintenance durably accepts a caller-chosen ID. Repeating the same ID and
@@ -86,14 +94,11 @@ func (d *Driver) PlanMaintenance(ctx context.Context, id string, request Mainten
 	}
 	defer o.finish()
 	repeated := false
-	change, err := d.commit(o.ctx, func(tx *bolt.Tx) error {
+	change, err := d.commitJob(o.ctx, func(tx *bolt.Tx) error {
 		b := tx.Bucket(jobsKey)
 		if raw := b.Get([]byte(id)); raw != nil {
-			var old maintenanceRecord
-			if err := decode(raw, &old); err != nil {
-				return err
-			}
-			if err := old.validate(); err != nil {
+			old, err := decodeJob(raw)
+			if err != nil {
 				return err
 			}
 			if old.Request != request {
@@ -103,19 +108,15 @@ func (d *Driver) PlanMaintenance(ctx context.Context, id string, request Mainten
 			return nil
 		}
 		if request.Kind == DrainWork {
-			var m memberRecord
-			raw := tx.Bucket(membersKey).Get([]byte(request.Member))
-			if raw == nil {
-				return core.Fail(core.NotFound, nil)
-			}
-			if err := decode(raw, &m); err != nil {
+			m, err := findMember(tx, request.Member)
+			if err != nil {
 				return err
 			}
 			if m.Removed {
 				return core.Fail(core.MountUnavailable, nil)
 			}
 		}
-		job := maintenanceRecord{Version: 2, MaintenanceJob: MaintenanceJob{ID: id, Generation: rand.Text(), Request: request}}
+		job := maintenanceRecord{MaintenanceJob: MaintenanceJob{ID: id, Generation: rand.Text(), Request: request}}
 		return b.Put([]byte(id), encode(job))
 	})
 	if repeated && change.Effect == core.Applied {
@@ -143,18 +144,12 @@ func (d *Driver) MaintenanceJobs(ctx context.Context, after string, limit int) (
 		if string(k) == after {
 			k, raw = cursor.Next()
 		}
-		for len(jobs) < limit {
+		for k != nil && len(jobs) < limit {
 			if err := o.ctx.Err(); err != nil {
 				return err
 			}
-			if k == nil {
-				break
-			}
-			var record maintenanceRecord
-			if err := decode(raw, &record); err != nil {
-				return err
-			}
-			if err := record.validate(); err != nil {
+			record, err := decodeJob(raw)
+			if err != nil {
 				return err
 			}
 			jobs = append(jobs, record.MaintenanceJob)
@@ -165,16 +160,12 @@ func (d *Driver) MaintenanceJobs(ctx context.Context, after string, limit int) (
 	return
 }
 
-func (d *Driver) maintenanceRecord(tx *bolt.Tx, id string) (r maintenanceRecord, err error) {
+func findJob(tx *bolt.Tx, id string) (maintenanceRecord, error) {
 	raw := tx.Bucket(jobsKey).Get([]byte(id))
 	if raw == nil {
-		return r, core.Fail(core.NotFound, nil)
+		return maintenanceRecord{}, core.Fail(core.NotFound, nil)
 	}
-	if err = decode(raw, &r); err != nil {
-		return r, err
-	}
-	err = r.validate()
-	return r, err
+	return decodeJob(raw)
 }
 
 // MaintenanceStatus reads the latest committed intent without loading shard data.
@@ -185,7 +176,7 @@ func (d *Driver) MaintenanceStatus(ctx context.Context, id string) (job Maintena
 	}
 	defer o.finish()
 	err = d.db.View(func(tx *bolt.Tx) error {
-		r, e := d.maintenanceRecord(tx, id)
+		r, e := findJob(tx, id)
 		job = r.MaintenanceJob
 		return e
 	})
@@ -205,7 +196,7 @@ func (d *Driver) RunMaintenance(ctx context.Context, id string, limit int, optio
 	var record maintenanceRecord
 	err = d.db.View(func(tx *bolt.Tx) error {
 		var e error
-		record, e = d.maintenanceRecord(tx, id)
+		record, e = findJob(tx, id)
 		return e
 	})
 	if err != nil {
@@ -228,10 +219,7 @@ func (d *Driver) RunMaintenance(ctx context.Context, id string, limit int, optio
 		return record.MaintenanceJob, core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	record.Done = err == nil && !record.Last.More
-	record.Version = 2
-	d.state.Lock()
 	saveErr := d.update(func(tx *bolt.Tx) error { return tx.Bucket(jobsKey).Put([]byte(id), encode(record)) })
-	d.state.Unlock()
 	return record.MaintenanceJob, errors.Join(err, saveErr, o.ctx.Err())
 }
 
@@ -245,9 +233,9 @@ func (d *Driver) ForgetMaintenance(ctx context.Context, id string, options ...Ma
 	}
 	defer o.finish()
 	defer d.maintenance.Unlock()
-	return d.commit(o.ctx, func(tx *bolt.Tx) error {
+	return d.commitJob(o.ctx, func(tx *bolt.Tx) error {
 		b := tx.Bucket(jobsKey)
-		record, err := d.maintenanceRecord(tx, id)
+		record, err := findJob(tx, id)
 		if err != nil {
 			return err
 		}

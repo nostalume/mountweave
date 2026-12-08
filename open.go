@@ -122,12 +122,12 @@ func (c *Core) openAt(ctx context.Context, p Principal, at *location, options Op
 		lifetime = []context.Context{context.WithoutCancel(ctx)}
 	}
 	u, err := c.admitAt(ctx, p, ReadAction, at, lifetime...)
-	return c.openUse(ctx, p, u, options, err, nil)
+	return c.openUse(ctx, p, u, options, err, nil, nil)
 }
 
 // openUse owns timeout, adoption and cleanup for either a rooted open or a child
 // open from an already bound parent. Only the parent constructs the latter.
-func (c *Core) openUse(ctx context.Context, p Principal, u *use, options OpenOptions, err error, openChild func(context.Context) (Opened, error), bodyOrder ...*OrderTurn) (Content, error) {
+func (c *Core) openUse(ctx context.Context, p Principal, u *use, options OpenOptions, err error, openChild func(context.Context) (Opened, error), owner *OrderTurn) (Content, error) {
 	unchanged := Content{Change: Change{Effect: Unchanged}}
 	if err != nil {
 		return unchanged, err
@@ -190,10 +190,6 @@ func (c *Core) openUse(ctx context.Context, p Principal, u *use, options OpenOpt
 	}
 	if options.Mode == LiveEdit {
 		opened.Change, openErr = c.finishChange(u, opened.Change, openErr, true)
-	}
-	var owner *OrderTurn
-	if len(bodyOrder) != 0 {
-		owner = bodyOrder[0]
 	}
 	return c.adoptOpened(u, p, options, opened, openErr, owner)
 }

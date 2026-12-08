@@ -93,6 +93,10 @@ func (c *Core) admit(ctx context.Context, p Principal, action Action, target Add
 
 // admitChecked consumes a path already checked at the public boundary.
 func (c *Core) admitChecked(ctx context.Context, p Principal, action Action, target Address, lifetime ...context.Context) (*use, []string, error) {
+	return c.admitAddress(ctx, p, action, target, false, lifetime...)
+}
+
+func (c *Core) admitAddress(ctx context.Context, p Principal, action Action, target Address, allowPrefix bool, lifetime ...context.Context) (*use, []string, error) {
 	if err := c.authorizeChecked(ctx, p, action, target); err != nil {
 		return nil, nil, err
 	}
@@ -105,7 +109,7 @@ func (c *Core) admitChecked(ctx context.Context, p Principal, action Action, tar
 	if !at.validExtent() {
 		return nil, nil, Fail(InvalidPath, nil)
 	}
-	if at.prefixRange {
+	if at.prefixRange && !allowPrefix {
 		return nil, nil, Fail(UnsupportedOperation, nil)
 	}
 	u, err := c.borrowAuthorized(ctx, p, action, at, lifetime...)

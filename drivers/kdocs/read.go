@@ -184,11 +184,8 @@ type download struct {
 }
 
 func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOptions) (core.Opened, error) {
-	if err := o.Validate(); err != nil {
+	if err := httpcontent.ValidateUnconditionalStream(o); err != nil {
 		return core.Opened{}, err
-	}
-	if o.Mode != core.StreamRead || o.NoFollow || o.Selection.Version != "" || !o.Selection.When.Empty() {
-		return core.Opened{}, core.Fail(core.UnsupportedOperation, nil)
 	}
 	f, err := d.resolve(ctx, a)
 	if err != nil {

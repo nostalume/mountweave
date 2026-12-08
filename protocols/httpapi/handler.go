@@ -70,7 +70,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.life.Lock()
 	if h.closed {
 		h.life.Unlock()
-		writeStatusProblem(w, r, id, 503, "unavailable", nil)
+		writeStatusProblem(w, r, id, 503, "unavailable", nil, nil)
 		return
 	}
 	h.requests.Add(1)
@@ -123,12 +123,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if allow == "" {
-		writeStatusProblem(w, r, id, 404, "not_found", nil)
+		writeStatusProblem(w, r, id, 404, "not_found", nil, nil)
 		return
 	}
 	if !permitted {
 		w.Header().Set("Allow", allow)
-		writeStatusProblem(w, r, id, 405, "invalid_request", nil)
+		writeStatusProblem(w, r, id, 405, "invalid_request", nil, nil)
 		return
 	}
 	if r.URL.Path == "/api/v1/fs/operations" {
@@ -177,9 +177,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	target := query.Get("path")
 	if mutation {
-		result, changeErr := h.change(r, principal, target)
+		result, changeErr := h.change(r, principal, query)
 		httpwire.EvidenceHeaders(w, result.Evidence)
 		*effect = result.Effect
 		if changeErr != nil {
@@ -193,6 +192,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]string{"effect": result.Effect.String()})
 		return
 	}
+	target := query.Get("path")
 	conditions, err := httpwire.ParseConditions(r.Header)
 	if err != nil {
 		fail(err)
@@ -233,8 +233,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // change projects only supported synchronous mutations. Conditions are never
 // evaluated by a racy metadata preflight before an irreversible operation.
-func (h *Handler) change(r *http.Request, p core.Principal, target string) (core.Change, error) {
+func (h *Handler) change(r *http.Request, p core.Principal, query url.Values) (core.Change, error) {
 	refused := core.Change{Effect: core.Unchanged}
+	target := core.Path(query.Get("path"))
 	conditions, conditionErr := httpwire.ParseConditions(r.Header)
 	if conditionErr != nil {
 		return refused, conditionErr
@@ -258,8 +259,8 @@ func (h *Handler) change(r *http.Request, p core.Principal, target string) (core
 		if input == nil {
 			input = http.NoBody
 		}
-		replace := r.URL.Query().Get("replace")
-		if _, present := r.URL.Query()["replace"]; present && replace != "true" && replace != "false" {
+		replace := query.Get("replace")
+		if query.Has("replace") && replace != "true" && replace != "false" {
 			return refused, core.Fail(core.InvalidRequest, nil)
 		}
 		options := fileWriteOptions(replace == "true")
@@ -269,7 +270,7 @@ func (h *Handler) change(r *http.Request, p core.Principal, target string) (core
 			}
 			options.Policy = core.Publish(conditions.When)
 		}
-		change, err := h.core.Write(r.Context(), p, core.Path(target), input, length, options)
+		change, err := h.core.Write(r.Context(), p, target, input, length, options)
 		if conditions.When.IsAbsent() && change.Effect == core.Unchanged && core.CodeOf(err) == core.AlreadyExists {
 			err = core.Fail(core.PreconditionFailed, errors.Join(&core.ConditionFailure{Negative: true}, err))
 		}
@@ -281,12 +282,12 @@ func (h *Handler) change(r *http.Request, p core.Principal, target string) (core
 		if r.ContentLength != 0 {
 			return refused, core.Fail(core.InvalidRequest, nil)
 		}
-		return h.core.Mkdir(r.Context(), p, core.Path(target))
+		return h.core.Mkdir(r.Context(), p, target)
 	case http.MethodDelete:
 		if r.ContentLength != 0 {
 			return refused, core.Fail(core.InvalidRequest, nil)
 		}
-		return h.core.Remove(r.Context(), p, core.Path(target), core.RemoveOptions{When: conditions.When})
+		return h.core.Remove(r.Context(), p, target, core.RemoveOptions{When: conditions.When})
 	default:
 		return refused, core.Fail(core.UnsupportedOperation, nil)
 	}
@@ -302,6 +303,7 @@ func (h *Handler) entry(w http.ResponseWriter, r *http.Request, id string, princ
 	return nil
 }
 func (h *Handler) entries(w http.ResponseWriter, r *http.Request, id string, principal core.Principal, target string, query url.Values, conditions httpwire.Conditions) error {
+	ctx := r.Context()
 	req := core.ListRequest{Query: core.Children(core.Path(target)), Cursor: query.Get("cursor"), When: conditions.When}
 	if req.Cursor == "" {
 		req.CursorTTL = h.cursorTTL
@@ -316,19 +318,32 @@ func (h *Handler) entries(w http.ResponseWriter, r *http.Request, id string, pri
 		}
 		req.Limit = n
 	}
-	page, err := h.core.List(r.Context(), principal, req)
+	page, err := h.core.List(ctx, principal, req)
 	if err != nil {
 		return err
+	}
+	delivered := false
+	// Existing continuations keep their replay token. The first request owns
+	// its cursor until it successfully delivers the token.
+	if req.Cursor == "" && page.NextCursor != nil {
+		defer func() {
+			if !delivered {
+				_ = h.core.ReleaseCursor(context.WithoutCancel(ctx), principal, *page.NextCursor)
+			}
+		}()
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 	items := make([]entryView, len(page.Items))
 	for i, e := range page.Items {
 		items[i] = treeEntry(e)
 	}
-	writeJSON(w, 200, struct {
+	delivered = writeJSON(w, 200, struct {
 		Items           []entryView `json:"items"`
 		NextCursor      *string     `json:"next_cursor"`
 		CursorExpiresAt *time.Time  `json:"cursor_expires_at"`
-	}{items, page.NextCursor, page.CursorExpiresAt})
+	}{items, page.NextCursor, page.CursorExpiresAt}) && ctx.Err() == nil
 	return nil
 }
 func (h *Handler) content(w http.ResponseWriter, r *http.Request, id string, principal core.Principal, target string, conditions httpwire.Conditions) error {
@@ -374,14 +389,15 @@ func contentHeaders(w http.ResponseWriter, name string, length *int64) {
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	httpwire.LengthHeader(w.Header(), length)
 }
-func writeJSON(w http.ResponseWriter, status int, value any) {
+func writeJSON(w http.ResponseWriter, status int, value any) bool {
 	data, err := json.Marshal(value)
 	if err != nil {
 		panic(err)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(data)
+	n, err := w.Write(data)
+	return err == nil && n == len(data)
 }
 func writeProblem(w http.ResponseWriter, r *http.Request, id string, err error, effect *core.Effect) {
 	if r.Context().Err() != nil {
@@ -391,7 +407,7 @@ func writeProblem(w http.ResponseWriter, r *http.Request, id string, err error, 
 		if status == 304 {
 			w.WriteHeader(status)
 		} else {
-			writeStatusProblem(w, r, id, status, string(core.CodeOf(err)), effect)
+			writeStatusProblem(w, r, id, status, string(core.CodeOf(err)), effect, nil)
 		}
 		return
 	}
@@ -399,15 +415,18 @@ func writeProblem(w http.ResponseWriter, r *http.Request, id string, err error, 
 	if status == http.StatusRequestedRangeNotSatisfiable {
 		httpwire.RangeErrorHeader(w.Header(), err)
 	}
-	writeStatusProblem(w, r, id, status, string(code), effect)
+	writeStatusProblem(w, r, id, status, string(code), effect, nil)
 }
-func writeStatusProblem(w http.ResponseWriter, r *http.Request, id string, status int, code string, effect *core.Effect) {
+func writeStatusProblem(w http.ResponseWriter, r *http.Request, id string, status int, code string, effect *core.Effect, result any) {
 	if status == 401 {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="files"`)
 	}
 	problem := map[string]any{"type": "about:blank", "title": http.StatusText(status), "status": status, "code": code, "request_id": id}
 	if effect != nil {
 		problem["effect"] = effect.String()
+	}
+	if result != nil {
+		problem["result"] = result
 	}
 	data, _ := json.Marshal(problem)
 	w.Header().Set("Content-Type", "application/problem+json")

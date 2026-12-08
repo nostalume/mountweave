@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 
 	core "github.com/nostalume/mountweave"
@@ -14,6 +15,8 @@ import (
 // Its mutable admission fields are protected by Driver.state.
 type memberRuntime struct {
 	native               core.Driver
+	namespace            core.Namespace
+	reclaimOnDelete      bool
 	life                 context.Context
 	cancel               context.CancelFunc
 	uses                 int
@@ -23,11 +26,21 @@ type memberRuntime struct {
 	closeErr, cleanupErr error
 }
 
-func newMemberRuntime(native core.Driver) *memberRuntime {
+func newMemberRuntime(native core.Driver, namespace core.Namespace, reclaimOnDelete bool) *memberRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
 	idle := make(chan struct{})
 	close(idle)
-	return &memberRuntime{native: native, life: ctx, cancel: cancel, idle: idle}
+	return &memberRuntime{native: native, namespace: namespace, reclaimOnDelete: reclaimOnDelete, life: ctx, cancel: cancel, idle: idle}
+}
+
+func supportsMemberNamespace(native core.Driver, namespace core.Namespace) bool {
+	if namespace != core.TreeNamespace && namespace != core.KeyNamespace {
+		return false
+	}
+	if support, ok := native.(core.NamespaceSupport); ok {
+		return support.SupportsNamespace(namespace)
+	}
+	return native == nil || namespace == core.TreeNamespace
 }
 func (m *memberRuntime) close() error {
 	if m == nil {
@@ -61,6 +74,15 @@ type memberUse struct {
 	cancel     context.CancelFunc
 	stop       func() bool
 	cleanupErr error
+}
+
+// Tree member names retain their historical leading slash. A key member
+// addresses the same private object name relative to its bound root.
+func (u *memberUse) address(path string) core.NativeAddress {
+	if u.owner.namespace == core.KeyNamespace {
+		return core.NativeKey(strings.TrimPrefix(path, "/"))
+	}
+	return core.NativePath(path)
 }
 
 func (u *memberUse) finish() {
@@ -103,7 +125,7 @@ func (d *Driver) createShard(ctx context.Context, shard shardRecord, input io.Re
 	if !ok {
 		return core.Change{Effect: core.Unchanged}, core.Fail(core.UnsupportedOperation, nil)
 	}
-	change, err := creator.Create(u.ctx, core.NativePath(shard.Path), input, &length)
+	change, err := creator.Create(u.ctx, u.address(shard.Path), input, &length)
 	return change, errors.Join(err, u.ctx.Err())
 }
 
@@ -121,19 +143,17 @@ func (d *Driver) ReconnectMember(ctx context.Context, id, identity string, build
 		return unchanged, err
 	}
 	defer o.finish()
+	var namespace core.Namespace
 	d.state.Lock()
 	err = d.db.View(func(tx *bolt.Tx) error {
-		raw := tx.Bucket(membersKey).Get([]byte(id))
-		if raw == nil {
-			return core.Fail(core.NotFound, nil)
-		}
-		var m memberRecord
-		if err := decode(raw, &m); err != nil {
+		m, err := findMember(tx, id)
+		if err != nil {
 			return err
 		}
 		if m.Removed || m.Identity != identity {
 			return core.Fail(core.InvalidRequest, nil)
 		}
+		namespace = m.Namespace
 		return nil
 	})
 	old := d.members[id]
@@ -145,7 +165,7 @@ func (d *Driver) ReconnectMember(ctx context.Context, id, identity string, build
 		return unchanged, err
 	}
 	if old == nil {
-		old = newMemberRuntime(nil)
+		old = newMemberRuntime(nil, namespace, false)
 		d.members[id] = old
 	}
 	old.retiring, old.changing = true, true
@@ -172,9 +192,12 @@ func (d *Driver) ReconnectMember(ctx context.Context, id, identity string, build
 	if err == nil && native == nil {
 		err = core.Fail(core.InvalidUpstreamResponse, nil)
 	}
+	if err == nil && !supportsMemberNamespace(native, namespace) {
+		err = core.Fail(core.InvalidRequest, errors.New("replacement driver does not support the stored member namespace"))
+	}
 	if err != nil {
 		if native != nil {
-			candidate := newMemberRuntime(native)
+			candidate := newMemberRuntime(native, namespace, old.reclaimOnDelete)
 			candidate.retiring = true
 			err = errors.Join(err, candidate.close())
 			d.state.Lock()
@@ -184,7 +207,7 @@ func (d *Driver) ReconnectMember(ctx context.Context, id, identity string, build
 		return applied, err
 	}
 	d.state.Lock()
-	d.members[id] = newMemberRuntime(native)
+	d.members[id] = newMemberRuntime(native, namespace, old.reclaimOnDelete)
 	d.state.Unlock()
 	return applied, o.ctx.Err()
 }

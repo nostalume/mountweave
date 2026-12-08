@@ -295,7 +295,6 @@ func (c *Core) CopyTree(ctx context.Context, p Principal, sourceAddress, targetA
 				return row, row.Err
 			}}
 		})
-	complete = fulfilled(result.Items, WritePhase, planned)
 	directoryFailures(err, func(i int, cause error) {
 		result.Items = append(result.Items, TreeItemResult{RelativePath: directories[i].path, Side: SourceSide, Phase: ReadPhase, Change: Change{Effect: Unchanged}, Err: cause})
 	})

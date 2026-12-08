@@ -116,6 +116,51 @@ func (c *Core) List(ctx context.Context, p Principal, r ListRequest) (Page, erro
 	return s.next(ctx, "", Condition{})
 }
 
+// FirstKey observes the first object under a key prefix. The request owns its
+// iterator and releases it before returning, without reserving a cursor slot.
+func (c *Core) FirstKey(ctx context.Context, p Principal, prefix Address) (_ Entry, _ bool, err error) {
+	ctx, turn, err := enterOrder(ctx, nil)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer turn.finish(false)
+	if err := c.validateInput(ctx, prefix); err != nil {
+		return Entry{}, false, err
+	}
+	if !prefix.IsPrefix() {
+		return Entry{}, false, Fail(InvalidRequest, nil)
+	}
+	u, _, err := c.admitAddress(ctx, p, ListAction, prefix, true)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	s := session{query: Keys(prefix.Space(), prefix.Value(), ""), limit: 1, use: u, mount: u.mount, binding: u.binding, life: u.ctx}
+	defer func() {
+		if !s.iterClosed {
+			err = errors.Join(err, s.closeIterator())
+		}
+	}()
+	s.iter, err = u.mount.driver.Enumerate(u.ctx, NativeKeys(u.path, ""))
+	if err != nil {
+		return Entry{}, false, err
+	}
+	if s.iter == nil {
+		return Entry{}, false, Fail(InvalidUpstreamResponse, errors.New("enumeration has no iterator"))
+	}
+	for {
+		page, more, err := s.advance(ctx)
+		if err != nil {
+			return Entry{}, false, err
+		}
+		if len(page.Items) != 0 {
+			return page.Items[0], true, nil
+		}
+		if !more {
+			return Entry{}, false, nil
+		}
+	}
+}
+
 func (q Query) action() Action {
 	if q.trash {
 		return TrashListAction
@@ -309,7 +354,7 @@ func (s *session) validLocked() bool {
 		((s.mount != nil && !s.mount.retiring && s.binding.active && s.revision == s.mount.revision) || (s.mount == nil && s.version == s.core.version))
 }
 
-// advance owns only native progress and projection, under the session lock.
+// advance owns only native progress and projection. The caller owns the iterator.
 func (s *session) advance(ctx context.Context) (Page, bool, error) {
 	if len(s.pending) == 0 && !s.eof {
 		call, end := requestScope(ctx, s.life)

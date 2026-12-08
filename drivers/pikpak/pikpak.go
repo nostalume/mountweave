@@ -108,11 +108,8 @@ func validID(id string) bool { return id != "*" && core.ValidName(id) }
 func fileURL(id, usage string) string { return filesURL + "/" + url.PathEscape(id) + "?usage=" + usage }
 
 func (d *Driver) check(ctx context.Context, address core.NativeAddress) error {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	if address.Namespace() != core.TreeNamespace {
 		return core.Fail(core.UnsupportedOperation, nil)

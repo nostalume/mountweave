@@ -330,9 +330,8 @@ func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
 	if i.done {
 		return nil, io.EOF
 	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(i.life, cancel)
-	defer func() { stop(); cancel() }()
+	call, scope := childscan.PageContext(ctx, i.life)
+	defer scope.End()
 	var items []core.Metadata
 	var err error
 	if i.trash {

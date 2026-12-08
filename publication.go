@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 )
 
 // PublicationCapabilities describes complete file publication by one bound
@@ -17,6 +18,8 @@ type PublicationCapabilities struct {
 	Replace        bool
 	RequiresLength bool
 	ObserveTarget  bool
+	// KeyConstraint supports atomic file/collection constraints on publication and removal.
+	KeyConstraint bool
 }
 
 // PublicationCapabilityProvider optionally describes the prepared driver in
@@ -29,7 +32,13 @@ type PublicationCapabilityProvider interface {
 // PublicationCapabilities reports the installed generation for a stat-admitted
 // address without reading the target or granting permission to write it.
 func (c *Core) PublicationCapabilities(ctx context.Context, p Principal, target Address) (PublicationCapabilities, error) {
-	u, _, err := c.admit(ctx, p, StatAction, target)
+	if c == nil {
+		return PublicationCapabilities{}, Fail(InvalidRequest, nil)
+	}
+	if err := c.validateInput(ctx, target); err != nil {
+		return PublicationCapabilities{}, err
+	}
+	u, _, err := c.admitAddress(ctx, p, StatAction, target, true)
 	if err != nil {
 		return PublicationCapabilities{}, err
 	}
@@ -131,4 +140,32 @@ const (
 type PublicationOptions struct {
 	When          Condition
 	ObserveTarget bool
+	KeyConstraint *KeyConstraint
+}
+
+// KeyConstraint preserves a slash-delimited view during a key mutation. Root
+// is empty or slash-terminated, relative to the selected key binding (native
+// in driver options). A file needs an explicit parent marker below Root and
+// cannot share its name with a collection. A zero-byte slash-terminated write
+// creates a collection only when the entire name is free. The driver enforces
+// these conditions at commit.
+type KeyConstraint struct {
+	Root string
+}
+
+func (u *use) nativeKeyConstraint(guard *KeyConstraint) (*KeyConstraint, error) {
+	if guard == nil {
+		return nil, nil
+	}
+	addr := u.address()
+	root := guard.Root
+	if addr.Namespace() != KeyNamespace || (root != "" && !strings.HasSuffix(root, "/")) ||
+		!strings.HasPrefix(addr.Value(), root) || addr.Value() == root {
+		return nil, Fail(InvalidRequest, nil)
+	}
+	if provider, ok := u.mount.driver.(PublicationCapabilityProvider); !ok ||
+		!provider.PublicationCapabilities(KeyNamespace).KeyConstraint {
+		return nil, Fail(UnsupportedOperation, nil)
+	}
+	return &KeyConstraint{Root: u.keyBase() + root}, nil
 }

@@ -74,13 +74,7 @@ func (d *Driver) Close() error {
 }
 
 func (d *Driver) active(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
-	}
-	return nil
+	return httpcontent.CheckActive(ctx, &d.closed)
 }
 
 func call[T any](ctx context.Context, d *Driver, method, route string) (data T, err error) {

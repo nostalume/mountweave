@@ -39,7 +39,7 @@ type objectEntry struct {
 
 type prefixEntry struct{ Prefix string }
 
-func (h *Handler) list(w http.ResponseWriter, r *http.Request, actor core.Principal, name, space string, q url.Values) error {
+func (h *Handler) list(w http.ResponseWriter, r *http.Request, actor core.Principal, name string, bucket Bucket, q url.Values) error {
 	maxKeys := 1000
 	if q.Has("max-keys") {
 		n, err := strconv.ParseUint(q.Get("max-keys"), 10, 31)
@@ -69,7 +69,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, actor core.Princi
 		}
 		after = originalAfter
 	}
-	req := core.ListRequest{Query: core.Keys(space, prefix, delimiter).After(after), Limit: min(max(maxKeys, 1), core.MaxPage), Cursor: cursor}
+	req := core.ListRequest{Query: core.Keys(bucket.Space, bucket.Prefix+prefix, delimiter).After(bucket.Prefix + after), Limit: min(max(maxKeys, 1), core.MaxPage), Cursor: cursor}
 	if cursor == "" {
 		req.CursorTTL = h.options.CursorTTL
 	}
@@ -92,7 +92,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, actor core.Princi
 		}
 	}()
 	result := bucketPage{XMLNS: "http://s3.amazonaws.com/doc/2006-03-01/", Name: name, MaxKeys: maxKeys, EncodingType: encoding, ContinuationToken: token}
-	err = result.project(page, prefix, delimiter, after, encoding == "url", maxKeys)
+	err = result.project(page, bucket.Prefix, prefix, delimiter, after, encoding == "url", maxKeys)
 	if err != nil {
 		return err
 	}
@@ -109,7 +109,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, actor core.Princi
 	return nil
 }
 
-func (p *bucketPage) project(page core.Page, prefix, delimiter, after string, encode bool, maxKeys int) error {
+func (p *bucketPage) project(page core.Page, root, prefix, delimiter, after string, encode bool, maxKeys int) error {
 	project := func(s string) (string, error) {
 		if len(s) > 1024 || !utf8.ValidString(s) {
 			return "", core.Fail(core.UnrepresentableName, nil)
@@ -136,14 +136,19 @@ func (p *bucketPage) project(page core.Page, prefix, delimiter, after string, en
 		return nil
 	}
 	for _, entry := range page.Items {
-		key, err := project(entry.Address.Value())
+		relative, ok := strings.CutPrefix(entry.Address.Value(), root)
+		if !ok || relative == "" {
+			return core.Fail(core.InvalidUpstreamResponse, nil)
+		}
+		key, err := project(relative)
 		if err != nil {
 			return err
 		}
 		if entry.Kind == core.PrefixGroup {
 			p.CommonPrefixes = append(p.CommonPrefixes, prefixEntry{Prefix: key})
 		} else {
-			e := objectEntry{Key: key, Size: entry.Size, ETag: entry.Evidence.Validator.Tag}
+			// Use a stable wire value for sources without a modification time.
+			e := objectEntry{Key: key, Size: entry.Size, ETag: entry.Evidence.Validator.Tag, LastModified: "1970-01-01T00:00:00.000Z"}
 			if entry.ModifiedAt != nil {
 				e.LastModified = entry.ModifiedAt.UTC().Format("2006-01-02T15:04:05.000Z")
 			}

@@ -94,11 +94,8 @@ func (d *Driver) Close() error {
 }
 
 func (d *Driver) check(ctx context.Context, address core.NativeAddress) error {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	if address.Namespace() != core.TreeNamespace {
 		return core.Fail(core.UnsupportedOperation, nil)
@@ -107,11 +104,8 @@ func (d *Driver) check(ctx context.Context, address core.NativeAddress) error {
 }
 
 func (d *Driver) call(ctx context.Context, module string, fields url.Values, out any) (err error) {
-	if err := ctx.Err(); err != nil {
+	if err := httpcontent.CheckActive(ctx, &d.closed); err != nil {
 		return err
-	}
-	if d.closed.Load() {
-		return core.Fail(core.MountUnavailable, nil)
 	}
 	var payload bytes.Buffer
 	form := multipart.NewWriter(&payload)

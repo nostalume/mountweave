@@ -12,9 +12,32 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	core "github.com/nostalume/mountweave"
 )
+
+// CheckActive reports caller cancellation before a closed driver.
+func CheckActive(ctx context.Context, closed *atomic.Bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if closed.Load() {
+		return core.Fail(core.MountUnavailable, nil)
+	}
+	return nil
+}
+
+// ValidateUnconditionalStream admits ordinary HTTP reads and optional byte ranges.
+func ValidateUnconditionalStream(o core.OpenOptions) error {
+	if err := o.Validate(); err != nil {
+		return err
+	}
+	if o.Mode != core.StreamRead || o.NoFollow || o.Selection.Version != "" || !o.Selection.When.Empty() {
+		return core.Fail(core.UnsupportedOperation, nil)
+	}
+	return nil
+}
 
 // IsolatedClient copies a borrowed client's settings and transport. Drivers
 // handle redirects and request credentials explicitly; the copy has no cookie jar.

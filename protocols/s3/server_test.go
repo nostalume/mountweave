@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/xml"
@@ -44,15 +45,44 @@ func TestSigV4Example(t *testing.T) {
 	// Published AWS S3 GET Object example.
 	r.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
 	now := time.Date(2013, 5, 24, 0, 0, 0, 0, time.UTC)
-	if actor, _, err := h.authenticate(r, r.URL, now); err != nil || actor != "example" {
+	if actor, _, err := h.authenticate(r, r.URL, r.URL.Query(), now); err != nil || actor != "example" {
 		t.Fatal(actor, err)
 	}
-	if _, _, err := h.authenticate(r, r.URL, now.Add(time.Hour)); err == nil {
+	if _, _, err := h.authenticate(r, r.URL, r.URL.Query(), now.Add(time.Hour)); err == nil {
 		t.Fatal("stale signature accepted")
 	}
 	secret = "rotated-fixture-secret"
-	if _, _, err := h.authenticate(r, r.URL, now); err == nil {
+	if _, _, err := h.authenticate(r, r.URL, r.URL.Query(), now); err == nil {
 		t.Fatal("signature made with the retired secret was accepted")
+	}
+}
+
+func TestSigV4SignedZeroLength(t *testing.T) {
+	h := &Handler{options: Options{
+		Region: "us-east-1",
+		LookupIdentity: func(context.Context, string) (Identity, error) {
+			return Identity{Principal: "writer", SecretAccessKey: "fixture"}, nil
+		},
+	}}
+	now := time.Date(2026, 12, 8, 12, 34, 56, 0, time.UTC)
+	const wire = "PUT /objects/keys/ HTTP/1.1\r\nHost: localhost:9000\r\n" +
+		"X-Amz-Date: 20261208T123456Z\r\nX-Amz-Content-Sha256: UNSIGNED-PAYLOAD\r\n" +
+		"Authorization: AWS4-HMAC-SHA256 Credential=fixture/20261208/us-east-1/s3/aws4_request, " +
+		"SignedHeaders=content-length;host;x-amz-content-sha256;x-amz-date, " +
+		"Signature=05ab737f19f845cf754c2a59d53991c50dfee44b7dd2ef6f3dccddcfd44e5c03\r\n"
+	for _, framing := range []string{"Content-Length: 0\r\n", "Content-Length: 1\r\n", "", "Transfer-Encoding: chunked\r\n"} {
+		r, err := http.ReadRequest(bufio.NewReader(strings.NewReader(wire + framing + "\r\n")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		actor, payload, err := h.authenticate(r, r.URL, r.URL.Query(), now)
+		if framing == "Content-Length: 0\r\n" {
+			if err != nil || actor != "writer" || payload != unsignedPayload {
+				t.Fatal(actor, payload, err)
+			}
+		} else if err == nil {
+			t.Fatalf("modified framing %q accepted", framing)
+		}
 	}
 }
 
@@ -373,6 +403,9 @@ func TestSDKObjectWorkflow(t *testing.T) {
 		first, err := pager.NextPage(ctx)
 		if err != nil || !aws.ToBool(first.IsTruncated) || len(first.Contents) != 1 || aws.ToString(first.Contents[0].Key) != "a" {
 			t.Fatal(first, err)
+		}
+		if stamp := first.Contents[0].LastModified; stamp == nil || !stamp.Equal(time.Unix(0, 0)) {
+			t.Fatalf("last modified without upstream time = %v", stamp)
 		}
 		f.requireTrace(t, "auth writer list /native a", "native LIST vault/a")
 		reuse := *input

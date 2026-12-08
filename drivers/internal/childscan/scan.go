@@ -72,6 +72,23 @@ func Find[T any, ID comparable](ctx context.Context, name string, next func(cont
 	return child, nil
 }
 
+// PageScope releases one native request's cancellation links.
+type PageScope struct {
+	stop   func() bool
+	cancel context.CancelFunc
+}
+
+// PageContext makes one native request cancellable by its caller or iterator.
+func PageContext(ctx, life context.Context) (context.Context, PageScope) {
+	call, cancel := context.WithCancel(ctx)
+	return call, PageScope{stop: context.AfterFunc(life, cancel), cancel: cancel}
+}
+
+func (s PageScope) End() {
+	s.stop()
+	s.cancel()
+}
+
 // ReadPage scopes one native page request to the caller and iterator lifetime.
 // The iterator serializes calls and owns its native continuation and cleanup.
 func ReadPage[T any](ctx, life context.Context, n int, next func(context.Context) ([]T, error)) ([]T, error) {
@@ -81,10 +98,8 @@ func ReadPage[T any](ctx, life context.Context, n int, next func(context.Context
 	if n < 1 {
 		return nil, core.Fail(core.InvalidRequest, nil)
 	}
-	call, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(life, cancel)
-	defer cancel()
-	defer stop()
+	call, scope := PageContext(ctx, life)
+	defer scope.End()
 	items, err := next(call)
 	if cause := call.Err(); cause != nil {
 		if err == io.EOF {

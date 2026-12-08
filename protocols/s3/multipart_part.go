@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	core "github.com/nostalume/mountweave"
 	"github.com/nostalume/mountweave/input"
 	bolt "go.etcd.io/bbolt"
 )
@@ -26,7 +25,7 @@ const unlinkedInput = "?"
 
 func partKey(number int) []byte { return binary.BigEndian.AppendUint16(nil, uint16(number)) }
 
-func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, a uploadAccess, address core.Address, number int, payload string) (err error) {
+func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, a uploadAccess, number int, payload string) (err error) {
 	m := h.multipart
 	body, size, err := h.putBody(w, r, payload)
 	if err != nil {
@@ -49,7 +48,7 @@ func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, a uploadAcc
 	}); err != nil {
 		return err
 	}
-	if _, err := m.bound(r.Context(), record, address); err != nil {
+	if _, err := m.bound(r.Context(), record); err != nil {
 		return err
 	}
 

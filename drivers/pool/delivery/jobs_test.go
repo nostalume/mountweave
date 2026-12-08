@@ -20,26 +20,19 @@ import (
 
 func TestMaintenanceProtocolRecovery(t *testing.T) {
 	ctx := context.Background()
-	opts := pool.Options{MetadataPath: filepath.Join(t.TempDir(), "pool.db"), DataShards: 1, ParityShards: 1, ShardBytes: 8, MaxBufferedBytes: 32, LockTimeout: time.Second}
-	roots := []string{t.TempDir(), t.TempDir()}
-	open := func() *pool.Driver {
-		t.Helper()
-		opts.Members = nil
-		for n, root := range roots {
-			d, err := local.New(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			id := string(rune('a' + n))
-			opts.Members = append(opts.Members, pool.Member{ID: id, Identity: root, FailureDomain: id, Driver: d})
-		}
-		d, err := pool.New(opts)
+	opts := pool.Options{MetadataPath: filepath.Join(t.TempDir(), "pool.db"), CatalogID: "fixture", CatalogMembers: [2]string{"a", "b"}, DataShards: 2, ParityShards: 1, ShardBytes: 8, MaxBufferedBytes: 48, LockTimeout: time.Second}
+	for n, root := range []string{t.TempDir(), t.TempDir(), t.TempDir()} {
+		d, err := local.New(root)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return d
+		id := string(rune('a' + n))
+		opts.Members = append(opts.Members, pool.Member{ID: id, Identity: root, FailureDomain: id, Driver: d})
 	}
-	d := open()
+	d, err := pool.New(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() {
 		if err := d.Close(); err != nil {
 			t.Error(err)
@@ -128,12 +121,7 @@ func TestMaintenanceProtocolRecovery(t *testing.T) {
 	if len(page.Items) != 1 || page.Items[0].ID != "second" {
 		t.Fatal(page)
 	}
-	// Reopening the original owner preserves the intent independently of HTTP
-	// and queue lifetime. Missing owner reports unavailable, never an empty page.
-	if err = d.Close(); err != nil {
-		t.Fatal(err)
-	}
-	d = open()
+	// A missing owner reports unavailable, never an empty page.
 	call("GET", "/api/v1/jobs/job?source=archive&id=first&generation="+old.Generation, "admin", nil, 200)
 	offline = true
 	call("GET", "/api/v1/jobs?source=archive&limit=1", "admin", nil, 503)
@@ -166,11 +154,6 @@ func TestMaintenanceProtocolRecovery(t *testing.T) {
 	}
 	input["generation"] = current.Generation
 	denyObserve = true
-	w = call("POST", "/api/v1/jobs/actions", "admin", action, 200)
-	if !bytes.Contains(w.Body.Bytes(), []byte(`"done":true`)) {
-		t.Fatal(w.Body.String())
-	}
-	t.Logf("CONTRACT JobResult %s", w.Body.String())
 	w = call("POST", "/api/v1/tasks", "admin", action, 202)
 	var info httpapi.TaskInfo
 	_ = json.Unmarshal(w.Body.Bytes(), &info)
@@ -180,7 +163,8 @@ func TestMaintenanceProtocolRecovery(t *testing.T) {
 		var v httpapi.TaskView
 		_ = json.Unmarshal(w.Body.Bytes(), &v)
 		if v.State == task.Finished {
-			if v.Error != "" || !bytes.Contains(w.Body.Bytes(), []byte(`"source":"archive"`)) {
+			if v.Error != "" || !bytes.Contains(w.Body.Bytes(), []byte(`"source":"archive"`)) ||
+				!bytes.Contains(w.Body.Bytes(), []byte(`"done":true`)) {
 				t.Fatal(w.Body.String())
 			}
 			break

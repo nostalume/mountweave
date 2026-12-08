@@ -18,13 +18,25 @@ const (
 
 // Metadata contains observations, not an object identity or an owned handle.
 type Metadata struct {
-	Evidence   Evidence
-	Name       string
-	Kind       Kind
-	Size       *int64
-	ModifiedAt *time.Time
-	Recycle    *RecycleInfo
+	Evidence    Evidence
+	Name        string
+	Kind        Kind
+	Size        *int64
+	ModifiedAt  *time.Time
+	Recycle     *RecycleInfo
+	GroupMarker GroupMarker
 }
+
+// GroupMarker is the observation of the exact key at a PrefixGroup's address.
+// Zero leaves it unobserved. A confirmed empty marker and a missing marker are
+// equivalent for reading a directory projection.
+type GroupMarker uint8
+
+const (
+	GroupMarkerUnknown GroupMarker = iota
+	GroupMarkerClear
+	GroupMarkerNonempty
+)
 
 // RecycleInfo carries optional historical observations of a recycled entry.
 // A Driver reports the original path within its native tree root. Core
@@ -35,14 +47,15 @@ type RecycleInfo struct {
 }
 
 type Entry struct {
-	Evidence   Evidence     `json:"evidence,omitzero"`
-	Address    Address      `json:"address,omitzero"`
-	Name       string       `json:"name"`
-	Kind       Kind         `json:"kind"`
-	Size       *int64       `json:"size"`
-	ModifiedAt *time.Time   `json:"modified_at"`
-	Recycle    *RecycleInfo `json:"recycle,omitempty"`
-	Virtual    bool         `json:"virtual"`
+	Evidence    Evidence     `json:"evidence,omitzero"`
+	Address     Address      `json:"address,omitzero"`
+	Name        string       `json:"name"`
+	Kind        Kind         `json:"kind"`
+	Size        *int64       `json:"size"`
+	ModifiedAt  *time.Time   `json:"modified_at"`
+	Recycle     *RecycleInfo `json:"recycle,omitempty"`
+	Virtual     bool         `json:"virtual"`
+	GroupMarker GroupMarker  `json:"-"`
 }
 
 func virtualEntry(p Address) Entry {
@@ -70,6 +83,7 @@ func projectMetadata(p Address, m Metadata, leaf bool) (Entry, error) {
 	e.Evidence = m.Evidence
 	e.Virtual = false
 	e.Size = copyPointer(m.Size)
+	e.GroupMarker = m.GroupMarker
 	if m.ModifiedAt != nil {
 		e.ModifiedAt = &modifiedAt
 	}
@@ -92,6 +106,9 @@ func validateMetadata(m Metadata, prefix, leaf bool) (time.Time, error) {
 		return time.Time{}, Fail(InvalidUpstreamResponse, nil)
 	}
 	if m.Size != nil && (*m.Size < 0 || m.Kind != File) {
+		return time.Time{}, Fail(InvalidUpstreamResponse, nil)
+	}
+	if m.GroupMarker > GroupMarkerNonempty || (m.GroupMarker != GroupMarkerUnknown && m.Kind != PrefixGroup) {
 		return time.Time{}, Fail(InvalidUpstreamResponse, nil)
 	}
 	if m.ModifiedAt == nil {

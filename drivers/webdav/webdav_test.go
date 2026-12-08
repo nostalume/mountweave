@@ -272,6 +272,63 @@ func response(r *http.Request, body string) *http.Response {
 	return &http.Response{Request: r, StatusCode: http.StatusMultiStatus, Header: make(http.Header), ContentLength: int64(len(body)), Body: contextBody{r.Context(), strings.NewReader(body)}}
 }
 
+func TestPoolPrivateFileRemoval(t *testing.T) {
+	const tag = `"shard-revision"`
+	for _, test := range []struct {
+		name, tag string
+		directory bool
+		status    int
+		effect    core.Effect
+		code      core.Code
+	}{
+		{name: "file", tag: tag, status: http.StatusNoContent, effect: core.Applied},
+		{name: "changed", tag: tag, status: http.StatusPreconditionFailed, effect: core.Unchanged, code: core.PreconditionFailed},
+		{name: "uncertain", tag: tag, status: http.StatusMultiStatus, effect: core.Unknown, code: core.UpstreamFailure},
+		{name: "collection", tag: tag, directory: true, effect: core.Unchanged, code: core.NotFile},
+		{name: "weak tag", tag: "W/" + tag, effect: core.Unchanged, code: core.UnsupportedOperation},
+		{name: "no tag", effect: core.Unchanged, code: core.UnsupportedOperation},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			deleted := false
+			client := &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == "PROPFIND" && r.URL.Path == "/dav/":
+					return response(r, property("/dav/", true)), nil
+				case r.Method == "PROPFIND" && r.URL.Path == "/dav/shard" && r.Header.Get("Depth") == "0":
+					props := property(r.URL.Path, test.directory)
+					if test.tag != "" {
+						props = strings.Replace(props, "</d:prop>", "<d:getetag>"+html.EscapeString(test.tag)+"</d:getetag></d:prop>", 1)
+					}
+					return response(r, props), nil
+				case r.Method == http.MethodDelete && r.URL.Path == "/dav/shard" && test.status != 0:
+					if deleted || r.Header.Get("If-Match") != tag || r.Header.Get("Depth") != "" {
+						t.Fatalf("unsafe shard DELETE headers: %v", r.Header)
+					}
+					deleted = true
+					return &http.Response{StatusCode: test.status, Body: http.NoBody}, nil
+				default:
+					t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+					return nil, nil
+				}
+			})}
+			ctx := context.Background()
+			d, err := driver.Open(ctx, driver.Options{RootURL: "https://dav.test/dav/", Client: client})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			change, err := d.RemovePrivateFile(ctx, core.NativePath("/shard"))
+			var code core.Code
+			if err != nil {
+				code = core.CodeOf(err)
+			}
+			if change.Effect != test.effect || code != test.code || deleted != (test.status != 0) {
+				t.Fatalf("private removal: %+v %v, requested DELETE %v", change, err, deleted)
+			}
+		})
+	}
+}
+
 func TestNativePagingAndTrustBoundaries(t *testing.T) {
 	const objectID = "4da9b287af01802e15c3145ecb24056d85673bed"
 	const description = `<d:responsedescription xml:lang="zh">Page &amp; message</d:responsedescription>`
