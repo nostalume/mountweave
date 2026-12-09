@@ -2,6 +2,6 @@ module github.com/nostalume/mountweave/drivers/box
 
 go 1.24.0
 
-require github.com/nostalume/mountweave v0.8.0
+require github.com/nostalume/mountweave v0.8.1
 
 replace github.com/nostalume/mountweave => ../..
