@@ -110,6 +110,45 @@ func ReadPage[T any](ctx, life context.Context, n int, next func(context.Context
 	return items, err
 }
 
+// MapPages owns a listing whose native pages can be mapped to metadata without
+// further I/O. The listing still controls its continuation and page size.
+func MapPages[T any](ctx context.Context, next func(context.Context) ([]T, error), project func(T) (core.Metadata, bool)) core.Iterator {
+	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	return &pageIterator[T]{life: life, cancel: cancel, next: next, project: project}
+}
+
+type pageIterator[T any] struct {
+	mu      sync.Mutex
+	life    context.Context
+	cancel  context.CancelFunc
+	next    func(context.Context) ([]T, error)
+	project func(T) (core.Metadata, bool)
+}
+
+func (i *pageIterator[T]) Next(ctx context.Context, n int) ([]core.Metadata, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	items, err := ReadPage(ctx, i.life, n, i.next)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	result := make([]core.Metadata, 0, len(items))
+	for _, item := range items {
+		if entry, keep := i.project(item); keep {
+			result = append(result, entry)
+		}
+	}
+	return result, err
+}
+
+func (i *pageIterator[T]) Close() error {
+	i.cancel()
+	i.mu.Lock()
+	i.next, i.project = nil, nil
+	i.mu.Unlock()
+	return nil
+}
+
 // PageTokens tracks native progress within one listing. An empty token ends it
 // and releases its history. A repeated token leaves progress unchanged.
 type PageTokens struct {

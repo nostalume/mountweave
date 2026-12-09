@@ -332,8 +332,8 @@ func (d *Driver) finishCatalog(ctx context.Context, record catalogRecord, raw []
 	}
 	// The primary receipt proves the second copy existed even if that domain
 	// is lost before a cold restore.
-	hash := sha256.Sum256(raw)
-	if err := d.createCatalog(ctx, pos.Members[0], path+"-ack", hash[:]); err != nil {
+	next := nextCatalog(pos, raw)
+	if err := d.createCatalog(ctx, pos.Members[0], path+"-ack", next.Previous[:]); err != nil {
 		return err
 	}
 	d.state.Lock()
@@ -343,7 +343,7 @@ func (d *Driver) finishCatalog(ctx context.Context, record catalogRecord, raw []
 			return err
 		}
 		cfg := tx.Bucket(configKey)
-		if err := cfg.Put(catalogHeadKey, encode(nextCatalog(pos, raw))); err != nil {
+		if err := cfg.Put(catalogHeadKey, encode(next)); err != nil {
 			return err
 		}
 		return cfg.Delete(catalogPendingKey)
@@ -495,13 +495,7 @@ func (d *Driver) restoreCatalog(ctx context.Context) error {
 	// The local index is private during restore. Transaction rollback keeps an
 	// incomplete remote prefix from becoming a local writable database.
 	err = d.db.Update(func(tx *bolt.Tx) error {
-		for _, key := range poolBuckets {
-			if _, err := tx.CreateBucket(key); err != nil {
-				return err
-			}
-		}
-		cfg := tx.Bucket(configKey)
-		if err := cfg.Put(headerKey, encode(*g)); err != nil {
+		if err := createIndex(tx, d.layout); err != nil {
 			return err
 		}
 		for id, member := range first.Members {
@@ -533,7 +527,7 @@ func (d *Driver) restoreCatalog(ctx context.Context) error {
 			return err
 		}
 		pos.ReadOnly = true
-		return cfg.Put(catalogHeadKey, encode(pos))
+		return tx.Bucket(configKey).Put(catalogHeadKey, encode(pos))
 	})
 	if err == nil {
 		d.freezeCatalog(errRestored)

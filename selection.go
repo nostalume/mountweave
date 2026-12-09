@@ -81,7 +81,7 @@ func (c *Core) Capture(ctx context.Context, accesses ...AddressAccess) (*Selecti
 		s.ranges[at.mount] = r
 	}
 	for _, access := range accesses {
-		at, _, err := c.resolveRequestLocked(ctx, access.Address)
+		at, _, err := c.resolveRequestLocked(ctx, access.Address, false)
 		if err != nil {
 			return nil, err
 		}
@@ -161,7 +161,7 @@ func (c *Core) validateInput(ctx context.Context, target Address) error {
 	return target.Validate()
 }
 
-func (c *Core) resolveRequestLocked(ctx context.Context, targetAddress Address) (*location, []string, error) {
+func (c *Core) resolveRequestLocked(ctx context.Context, targetAddress Address, collectChildren bool) (*location, []string, error) {
 	target := targetAddress.Value()
 
 	if c.closed {
@@ -201,7 +201,7 @@ func (c *Core) resolveRequestLocked(ctx context.Context, targetAddress Address) 
 		return &location{binding: b, path: b.keyBase() + target, namespace: KeyNamespace, prefixRange: targetAddress.prefix}, nil, nil
 	}
 	if !ok {
-		return c.resolveLocked(target)
+		return c.resolveLocked(target, collectChildren)
 	}
 	var selected *binding
 	inside := false
@@ -223,6 +223,9 @@ func (c *Core) resolveRequestLocked(ctx context.Context, targetAddress Address) 
 		return nil, nil, Fail(InvalidRequest, errors.New("path is outside the selected ranges"))
 	}
 	if names, exists := s.children[target]; exists {
+		if !collectChildren {
+			names = nil
+		}
 		return nil, names, nil
 	}
 	return nil, nil, Fail(NotFound, nil)

@@ -168,9 +168,17 @@ func TestContentRangesConditionsAndHead(t *testing.T) {
 	}
 }
 
-type shortListReply struct{ *httptest.ResponseRecorder }
+type listReply struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+}
 
-func (w shortListReply) Write(body []byte) (int, error) {
+func (w listReply) Write(body []byte) (int, error) {
+	if w.cancel != nil {
+		n, err := w.ResponseRecorder.Write(body)
+		w.cancel()
+		return n, err
+	}
 	n, _ := w.ResponseRecorder.Write(body[:1])
 	return n, io.ErrClosedPipe
 }
@@ -181,14 +189,19 @@ func TestListCursorDelivery(t *testing.T) {
 	interrupt := func(target string) {
 		r := httptest.NewRequest(http.MethodGet, target, nil)
 		r.Header.Set("Authorization", "Bearer read-token")
-		w := shortListReply{httptest.NewRecorder()}
+		w := listReply{ResponseRecorder: httptest.NewRecorder()}
 		h.ServeHTTP(w, r)
 		if w.Code != http.StatusOK || w.Body.String() != "{" {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
 	interrupt(base)
-	first := request(t, h, "GET", base, "read-token", nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r := httptest.NewRequestWithContext(ctx, http.MethodGet, base, nil)
+	r.Header.Set("Authorization", "Bearer read-token")
+	first := listReply{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+	h.ServeHTTP(first, r)
 	var page core.Page
 	if err := json.Unmarshal(first.Body.Bytes(), &page); err != nil || page.NextCursor == nil {
 		t.Fatal(page, err)

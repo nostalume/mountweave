@@ -109,12 +109,12 @@ func (c *Core) Move(ctx context.Context, p Principal, source, target Address, po
 			return result, err
 		}
 	}
-	u, _, err := c.admitChecked(ctx, p, RemoveAction, source)
+	u, err := c.admitChecked(ctx, p, RemoveAction, source)
 	from, err := changeUse(u, err)
 	if err != nil {
 		return result, fmt.Errorf("source: %w", err)
 	}
-	u, _, err = c.admitChecked(ctx, p, CreateAction, target)
+	u, err = c.admitChecked(ctx, p, CreateAction, target)
 	to, err := changeUse(u, err)
 	if err != nil {
 		from.release()
@@ -162,7 +162,7 @@ func (c *Core) MoveInto(ctx context.Context, p Principal, source, directory Addr
 	}
 	defer from.release()
 	c.mu.Lock()
-	parent, _, err := c.resolveRequestLocked(ctx, directory)
+	parent, _, err := c.resolveRequestLocked(ctx, directory, false)
 	c.mu.Unlock()
 	if err != nil {
 		return result, err

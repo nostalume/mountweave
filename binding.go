@@ -183,7 +183,7 @@ func (c *Core) capture(ctx context.Context, target Address) *location {
 func (c *Core) captureChecked(ctx context.Context, target Address) *location {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	at, _, err := c.resolveRequestLocked(ctx, target)
+	at, _, err := c.resolveRequestLocked(ctx, target, false)
 	if err != nil || at == nil || !c.validAtLocked(at) || !at.validExtent() {
 		return nil
 	}
@@ -191,22 +191,31 @@ func (c *Core) captureChecked(ctx context.Context, target Address) *location {
 }
 
 // resolveLocked reads the live namespace after the Core's closed check.
-func (c *Core) resolveLocked(p string) (*location, []string, error) {
+func (c *Core) resolveLocked(p string, collectChildren bool) (*location, []string, error) {
 	if at := c.locationLocked(p); at != nil {
 		if at.mount.retiring {
 			return nil, nil, Fail(MountUnavailable, nil)
 		}
 		return at, nil, nil
 	}
+	if p == "/" && !collectChildren {
+		return nil, nil, nil
+	}
 	prefix := p
 	if p != "/" {
 		prefix += "/"
 	}
-	names := make(map[string]bool)
+	var names map[string]bool
+	if collectChildren {
+		names = make(map[string]bool)
+	}
 	for root, b := range c.bindings {
 		rest, ok := strings.CutPrefix(root, prefix)
 		if !b.active || b.mount.retiring || !ok || rest == "" {
 			continue
+		}
+		if !collectChildren {
+			return nil, nil, nil
 		}
 		child, _, _ := strings.Cut(rest, "/")
 		names[child] = true

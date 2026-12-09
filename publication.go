@@ -38,7 +38,7 @@ func (c *Core) PublicationCapabilities(ctx context.Context, p Principal, target 
 	if err := c.validateInput(ctx, target); err != nil {
 		return PublicationCapabilities{}, err
 	}
-	u, _, err := c.admitAddress(ctx, p, StatAction, target, true)
+	u, err := c.admitAddress(ctx, p, StatAction, target, true)
 	if err != nil {
 		return PublicationCapabilities{}, err
 	}

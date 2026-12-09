@@ -156,7 +156,7 @@ func (c *Core) inspect(ctx context.Context, p Principal, action Action, target A
 	if leaf && target.Namespace() != TreeNamespace {
 		return Entry{}, Fail(UnsupportedOperation, nil)
 	}
-	u, _, err := c.admit(ctx, p, action, target)
+	u, err := c.admit(ctx, p, action, target)
 	if err != nil {
 		return Entry{}, err
 	}

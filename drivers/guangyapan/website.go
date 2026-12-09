@@ -82,7 +82,7 @@ func OpenWebsite(ctx context.Context, o WebsiteOptions) (*Website, error) {
 	if o.RootID != "" && o.RootID != d.RootID() {
 		return nil, core.Fail(core.UpstreamAccessDenied, ErrWebsiteBindingMismatch)
 	}
-	first := iterator{d: d, parent: d.root}
+	first := listing{driver: d, parent: d.root}
 	if _, err := first.next(ctx); err != nil && err != io.EOF {
 		return nil, err
 	}
@@ -237,7 +237,7 @@ func (d *Website) RelocateInto(ctx context.Context, source, directory core.Nativ
 		return "", unknown, err
 	}
 
-	page := iterator{d: d.Driver, parent: parent.ID}
+	page := listing{driver: d.Driver, parent: parent.ID}
 	result, found, err := childscan.Unique(ctx, file.ID, page.next, func(f item) (string, string) { return f.ID, f.ID })
 	if err != nil || !found || result.Type != 1 {
 		return "", unknown, core.Fail(core.InvalidUpstreamResponse, errors.Join(err, errors.New("Guangya Pan did not confirm the moved file in the requested directory")))

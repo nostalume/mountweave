@@ -15,7 +15,7 @@ func (c *Core) availableChild(ctx context.Context, p Principal, directory Addres
 	if directory.Namespace() != TreeNamespace || !ValidName(preferred) {
 		return nil, Fail(InvalidRequest, nil)
 	}
-	parent, _, err := c.admit(ctx, p, StatAction, directory)
+	parent, err := c.admit(ctx, p, StatAction, directory)
 	if err != nil {
 		return nil, err
 	}

@@ -39,11 +39,16 @@ type stripeWork struct {
 }
 
 // nextStripe uses a short transaction and a runtime cursor, not a whole-pool plan.
-// A generation boundary is returned with Index=-1 for intent cleanup.
-func (d *Driver) nextStripe(cursor *scanCursor, garbage bool) (work stripeWork, found bool, err error) {
+// Collection already holds state across the scan and its cleanup decision.
+// A generation boundary has Index=-1 for intent cleanup.
+func (d *Driver) nextStripe(cursor *scanCursor, kind MaintenanceKind) (work stripeWork, found bool, err error) {
+	if kind != CollectWork {
+		d.state.Lock()
+		defer d.state.Unlock()
+	}
 	err = d.db.View(func(tx *bolt.Tx) error {
 		root := tx.Bucket(uploadsKey)
-		if garbage {
+		if kind == CollectWork {
 			root = tx.Bucket(garbageKey)
 		}
 		c := root.Cursor()
@@ -80,18 +85,21 @@ func (d *Driver) nextStripe(cursor *scanCursor, garbage bool) (work stripeWork, 
 			*cursor = scanCursor{ID: work.ID + "\x00"}
 		}
 		found = true
+		if kind != CollectWork {
+			work.Live = work.Live && work.Index >= 0 && d.active[work.ID] == nil
+		}
+		if kind == RepairWork && work.Live {
+			file, err := fileGeneration(tx, id)
+			if err != nil {
+				return err
+			}
+			return d.validateStripe(tx, file, work.Index, work.Stripe)
+		}
 		return nil
 	})
 	return
 }
 
-func (d *Driver) liveStripe(cursor *scanCursor) (stripeWork, bool, error) {
-	d.state.Lock()
-	defer d.state.Unlock()
-	work, found, err := d.nextStripe(cursor, false)
-	work.Live = work.Live && work.Index >= 0 && d.active[work.ID] == nil
-	return work, found, err
-}
 func (d *Driver) prune(tx *bolt.Tx, id string) error {
 	b := tx.Bucket(uploadsKey).Bucket([]byte(id))
 	if b == nil {
@@ -165,7 +173,7 @@ func (d *Driver) collect(o *operation, limit int, cursor *scanCursor) (result Ma
 			d.state.Unlock()
 			return result, errors.Join(err, stopped)
 		}
-		work, found, scanErr := d.nextStripe(cursor, true)
+		work, found, scanErr := d.nextStripe(cursor, CollectWork)
 		if scanErr != nil || !found {
 			d.state.Unlock()
 			err = errors.Join(err, scanErr)
@@ -225,13 +233,16 @@ func (d *Driver) collect(o *operation, limit int, cursor *scanCursor) (result Ma
 				if removeErr == nil && change.Effect != core.Applied {
 					removeErr = core.Fail(core.InvalidUpstreamResponse, nil)
 				}
-				if change.Effect == core.Applied || (change.Effect == core.Unchanged && core.CodeOf(removeErr) == core.NotFound) {
-					r.Reclaimed = true
-					result.Changed++
-					result.Bytes += width
-					if core.CodeOf(removeErr) == core.NotFound {
-						removeErr = nil
-					}
+				code := core.CodeOf(removeErr)
+				if change.Effect != core.Applied && !(change.Effect == core.Unchanged && code == core.NotFound) {
+					err = errors.Join(err, removeErr)
+					continue
+				}
+				r.Reclaimed = true
+				result.Changed++
+				result.Bytes += width
+				if code == core.NotFound {
+					removeErr = nil
 				}
 				err = errors.Join(err, removeErr)
 				// Persist every acknowledged release; a lost delete confirmation is
@@ -241,17 +252,16 @@ func (d *Driver) collect(o *operation, limit int, cursor *scanCursor) (result Ma
 				}
 			}
 		}
-		kept := s.Abandoned[:0]
-		for _, r := range s.Abandoned {
-			if !r.Reclaimed && r.Effect != core.Unchanged {
-				kept = append(kept, r)
-			}
-		}
-		s.Abandoned = kept
+		abandoned := len(s.Abandoned)
+		s.Abandoned = slices.DeleteFunc(s.Abandoned, func(r shardRecord) bool {
+			return r.Reclaimed || r.Effect == core.Unchanged
+		})
 		d.state.Lock()
 		saveErr := d.update(func(tx *bolt.Tx) error {
-			if err := d.putStripe(tx, work.ID, work.Index, s, nil); err != nil {
-				return err
+			if len(s.Abandoned) != abandoned {
+				if err := d.putStripe(tx, work.ID, work.Index, s, nil); err != nil {
+					return err
+				}
 			}
 			return d.prune(tx, work.ID)
 		})
@@ -319,7 +329,7 @@ func (d *Driver) drain(o *operation, id string, limit int, saved *drainState) (r
 		if err = o.ctx.Err(); err != nil {
 			break
 		}
-		work, found, scanErr := d.liveStripe(&cursor)
+		work, found, scanErr := d.nextStripe(&cursor, DrainWork)
 		if scanErr != nil || !found {
 			err = scanErr
 			break

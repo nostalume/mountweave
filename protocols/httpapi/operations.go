@@ -159,82 +159,71 @@ func treeResult(result core.TreeResult) FileResult {
 
 type fileRun func(context.Context, core.Principal) (FileResult, error)
 
-// FileTaskKinds prepares only logical bindings, never open bodies or uses.
-// Both HTTP delivery modes invoke the returned Work.Run without another file API.
-func FileTaskKinds(c *core.Core) map[string]TaskKind {
-	wrap := func(prepare func(json.RawMessage) ([]core.AddressAccess, fileRun, error)) TaskKind {
-		return TaskKind{
-			Prepare: func(ctx context.Context, p core.Principal, input json.RawMessage) (task.Work, error) {
-				accesses, run, err := prepare(input)
+func fileTask[I any](c *core.Core, prepare func(I) ([]core.AddressAccess, fileRun, error)) TaskKind {
+	return TaskKind{
+		Prepare: func(ctx context.Context, p core.Principal, input json.RawMessage) (task.Work, error) {
+			var request I
+			if err := decode(input, &request); err != nil {
+				return task.Work{}, err
+			}
+			accesses, run, err := prepare(request)
+			if err != nil {
+				return task.Work{}, err
+			}
+			var selected *core.Selection
+			if len(accesses) > 0 {
+				selected, err = c.Capture(ctx, accesses...)
 				if err != nil {
 					return task.Work{}, err
 				}
-				var selected *core.Selection
-				if len(accesses) > 0 {
-					selected, err = c.Capture(ctx, accesses...)
-					if err != nil {
-						return task.Work{}, err
-					}
+			}
+			return task.Work{Key: selected, Run: func(ctx context.Context, report func(any)) (any, error) {
+				if selected != nil {
+					ctx = selected.Context(ctx)
 				}
-				return task.Work{Key: selected, Run: func(ctx context.Context, report func(any)) (any, error) {
-					if selected != nil {
-						ctx = selected.Context(ctx)
-					}
-					report("running")
-					result, err := run(ctx, p)
-					return result, err
-				}}, nil
-			},
-			Project: func(s task.Snapshot) (TaskValues, error) {
-				return TaskValues{Progress: s.Progress, Result: s.Result}, nil
-			},
-		}
+				report("running")
+				return run(ctx, p)
+			}}, nil
+		},
+		Project: func(s task.Snapshot) (TaskValues, error) {
+			return TaskValues{Progress: s.Progress, Result: s.Result}, nil
+		},
 	}
+}
+
+// FileTaskKinds prepares only logical bindings, never open bodies or uses.
+// Both HTTP delivery modes invoke the returned Work.Run without another file API.
+func FileTaskKinds(c *core.Core) map[string]TaskKind {
 	paths := func(source, target string, move bool) []core.AddressAccess {
 		return []core.AddressAccess{{Address: core.Path(source), Write: move}, {Address: core.Path(target), Write: true}}
 	}
 	return map[string]TaskKind{
-		"fs.copy": wrap(func(raw json.RawMessage) ([]core.AddressAccess, fileRun, error) {
-			var i copyInput
-			err := decode(raw, &i)
-			if err != nil {
-				return nil, nil, err
-			}
+		"fs.copy": fileTask(c, func(i copyInput) ([]core.AddressAccess, fileRun, error) {
 			options, err := i.copyOptions()
 			return paths(i.Source, i.Target, false), func(ctx context.Context, p core.Principal) (FileResult, error) {
 				r, err := c.Copy(ctx, p, core.Path(i.Source), core.Path(i.Target), options)
 				return changeResult(r), err
 			}, err
 		}),
-		"fs.move": wrap(func(raw json.RawMessage) ([]core.AddressAccess, fileRun, error) {
-			var i moveInput
-			err := decode(raw, &i)
+		"fs.move": fileTask(c, func(i moveInput) ([]core.AddressAccess, fileRun, error) {
 			return paths(i.Source, i.Target, true), func(ctx context.Context, p core.Principal) (FileResult, error) {
 				r, err := c.Move(ctx, p, core.Path(i.Source), core.Path(i.Target), i.Options)
 				return moveResult(r), err
-			}, err
+			}, nil
 		}),
-		"fs.remove": wrap(func(raw json.RawMessage) ([]core.AddressAccess, fileRun, error) {
-			var i removeInput
-			err := decode(raw, &i)
+		"fs.remove": fileTask(c, func(i removeInput) ([]core.AddressAccess, fileRun, error) {
 			return []core.AddressAccess{{Address: core.Path(i.Path), Write: true}}, func(ctx context.Context, p core.Principal) (FileResult, error) {
 				r, err := c.Remove(ctx, p, core.Path(i.Path), core.RemoveOptions{When: i.When})
 				return changeResult(r), err
-			}, err
+			}, nil
 		}),
-		"fs.mkdir": wrap(func(raw json.RawMessage) ([]core.AddressAccess, fileRun, error) {
-			var i pathInput
-			err := decode(raw, &i)
+		"fs.mkdir": fileTask(c, func(i pathInput) ([]core.AddressAccess, fileRun, error) {
 			return []core.AddressAccess{{Address: core.Path(i.Path), Write: true}}, func(ctx context.Context, p core.Principal) (FileResult, error) {
 				r, err := c.Mkdir(ctx, p, core.Path(i.Path))
 				return changeResult(r), err
-			}, err
+			}, nil
 		}),
-		"fs.copy_batch": wrap(func(raw json.RawMessage) ([]core.AddressAccess, fileRun, error) {
-			var i copyBatchInput
-			if err := decode(raw, &i); err != nil {
-				return nil, nil, err
-			}
+		"fs.copy_batch": fileTask(c, func(i copyBatchInput) ([]core.AddressAccess, fileRun, error) {
 			if i.Items == nil || i.Concurrency < 0 {
 				return nil, nil, core.Fail(core.InvalidRequest, nil)
 			}
@@ -253,11 +242,7 @@ func FileTaskKinds(c *core.Core) map[string]TaskKind {
 				return itemResult(r), err
 			}, nil
 		}),
-		"fs.move_batch": wrap(func(raw json.RawMessage) ([]core.AddressAccess, fileRun, error) {
-			var i moveBatchInput
-			if err := decode(raw, &i); err != nil {
-				return nil, nil, err
-			}
+		"fs.move_batch": fileTask(c, func(i moveBatchInput) ([]core.AddressAccess, fileRun, error) {
 			if i.Items == nil || i.Concurrency < 0 {
 				return nil, nil, core.Fail(core.InvalidRequest, nil)
 			}
@@ -284,11 +269,7 @@ func FileTaskKinds(c *core.Core) map[string]TaskKind {
 				return out, err
 			}, nil
 		}),
-		"fs.remove_batch": wrap(func(raw json.RawMessage) ([]core.AddressAccess, fileRun, error) {
-			var i removeBatchInput
-			if err := decode(raw, &i); err != nil {
-				return nil, nil, err
-			}
+		"fs.remove_batch": fileTask(c, func(i removeBatchInput) ([]core.AddressAccess, fileRun, error) {
 			if i.Paths == nil || i.Concurrency < 0 {
 				return nil, nil, core.Fail(core.InvalidRequest, nil)
 			}
@@ -305,11 +286,7 @@ func FileTaskKinds(c *core.Core) map[string]TaskKind {
 				return itemResult(r), err
 			}, nil
 		}),
-		"fs.copy_tree": wrap(func(raw json.RawMessage) ([]core.AddressAccess, fileRun, error) {
-			var i copyTreeInput
-			if err := decode(raw, &i); err != nil {
-				return nil, nil, err
-			}
+		"fs.copy_tree": fileTask(c, func(i copyTreeInput) ([]core.AddressAccess, fileRun, error) {
 			if i.Options != nil {
 				return nil, nil, core.Fail(core.UnsupportedOperation, nil)
 			}
@@ -334,11 +311,7 @@ func FileTaskKinds(c *core.Core) map[string]TaskKind {
 				return treeResult(r), err
 			}, nil
 		}),
-		"fs.remove_tree": wrap(func(raw json.RawMessage) ([]core.AddressAccess, fileRun, error) {
-			var i removeTreeInput
-			if err := decode(raw, &i); err != nil {
-				return nil, nil, err
-			}
+		"fs.remove_tree": fileTask(c, func(i removeTreeInput) ([]core.AddressAccess, fileRun, error) {
 			if i.MaxEntries < 0 || i.MaxPlanBytes < 0 || i.Concurrency < 0 {
 				return nil, nil, core.Fail(core.InvalidRequest, nil)
 			}

@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	core "github.com/nostalume/mountweave"
@@ -150,38 +149,13 @@ func (d *Driver) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterat
 		}
 		return nil, core.Fail(core.NotDirectory, nil)
 	}
-	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	return &iterator{scan: listing{d: d}, life: life, cancel: cancel}, nil
-}
-
-type iterator struct {
-	mu     sync.Mutex
-	scan   listing
-	life   context.Context
-	cancel context.CancelFunc
-}
-
-func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	items, err := childscan.ReadPage(ctx, i.life, n, i.scan.next)
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-	result := make([]core.Metadata, 0, len(items))
-	for _, f := range items {
-		if f.State == "uploaded" {
-			result = append(result, f.metadata())
+	scan := listing{d: d}
+	return childscan.MapPages(ctx, scan.next, func(f asset) (core.Metadata, bool) {
+		if f.State != "uploaded" {
+			return core.Metadata{}, false
 		}
-	}
-	return result, err
-}
-
-func (i *iterator) Close() error {
-	i.cancel()
-	i.mu.Lock()
-	i.mu.Unlock()
-	return nil
+		return f.metadata(), true
+	}), nil
 }
 
 func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOptions) (core.Opened, error) {

@@ -13,9 +13,9 @@ import (
 )
 
 // Iterator owns a native enumeration. Next has one caller; its positive size is
-// a hint, not a required batch length. An empty batch without io.EOF continues
-// the enumeration. Final entries may accompany io.EOF. Context applies only to
-// the current call, not to the lifetime of the iterator.
+// a hint, not a required batch length. An empty batch with no error continues
+// the enumeration. Final entries may accompany an exact io.EOF. Context
+// applies only to the current call, not to the lifetime of the iterator.
 type Iterator interface {
 	Next(context.Context, int) ([]Metadata, error)
 	Close() error
@@ -130,7 +130,7 @@ func (c *Core) FirstKey(ctx context.Context, p Principal, prefix Address) (_ Ent
 	if !prefix.IsPrefix() {
 		return Entry{}, false, Fail(InvalidRequest, nil)
 	}
-	u, _, err := c.admitAddress(ctx, p, ListAction, prefix, true)
+	u, err := c.admitAddress(ctx, p, ListAction, prefix, true)
 	if err != nil {
 		return Entry{}, false, err
 	}
@@ -180,7 +180,7 @@ func (c *Core) authorizeListCursor(ctx context.Context, p Principal, query Query
 		return err
 	}
 	c.mu.Lock()
-	at, _, err := c.resolveRequestLocked(ctx, query.address)
+	at, _, err := c.resolveRequestLocked(ctx, query.address, false)
 	inScope := trashRoot(at)
 	sameBinding := inScope && c.validAtLocked(at) && (s == nil || at.binding == s.binding)
 	c.mu.Unlock()
@@ -205,7 +205,7 @@ func (c *Core) beginList(ctx context.Context, p Principal, query Query, limit in
 		return nil, err
 	}
 	c.mu.Lock()
-	at, names, err := c.resolveRequestLocked(ctx, target)
+	at, names, err := c.resolveRequestLocked(ctx, target, true)
 	c.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -360,14 +360,14 @@ func (s *session) advance(ctx context.Context) (Page, bool, error) {
 		call, end := requestScope(ctx, s.life)
 		defer end()
 		batch, err := s.iter.Next(call, s.limit)
-		if err != nil && !errors.Is(err, io.EOF) {
+		if err != nil && err != io.EOF {
 			return Page{}, false, err
 		}
 		if err := call.Err(); err != nil {
 			return Page{}, false, err
 		}
 		s.pending = batch
-		s.eof = errors.Is(err, io.EOF)
+		s.eof = err == io.EOF
 	}
 	n := min(s.limit, len(s.pending))
 	page := Page{Items: make([]Entry, n)}

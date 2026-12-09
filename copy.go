@@ -58,7 +58,7 @@ func (c *Core) Copy(ctx context.Context, principal Principal, source, target Add
 	if from != nil {
 		opened, err = c.openAt(ctx, principal, from, OpenOptions{Selection: policy.Source})
 	} else {
-		u, _, admissionErr := c.admitChecked(ctx, principal, ReadAction, source)
+		u, admissionErr := c.admitChecked(ctx, principal, ReadAction, source)
 		opened, err = c.openUse(ctx, principal, u, OpenOptions{Selection: policy.Source}, admissionErr, nil, nil)
 	}
 	if err != nil {
@@ -110,7 +110,7 @@ func copyOpened(ctx context.Context, opened Content, publish func(io.Reader, *in
 // unavailable targets; prepared composite work uses its captured location.
 func (c *Core) copyContentRequest(ctx context.Context, p Principal, target Address, opened Content, write WriteOptions) (change Change, err error) {
 	defer func() { err = errors.Join(err, opened.Body.Close()) }()
-	u, _, err := c.admitChecked(ctx, p, write.action(), target)
+	u, err := c.admitChecked(ctx, p, write.action(), target)
 	u, err = changeUse(u, err)
 	return c.writeUse(u, opened.Body, opened.Length, write, err)
 }

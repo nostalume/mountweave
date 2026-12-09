@@ -597,3 +597,43 @@ func TestRejectedTaskCleanupAndAdapterShutdown(t *testing.T) {
 	}
 	wire(t, request(t, h, "GET", "/api/v1/info", "write-token", nil), 503)
 }
+
+func TestJobCleanupBlocksWorkAdmission(t *testing.T) {
+	c, _, _ := setup(t)
+	q, err := task.New(task.Options{Concurrency: 1, Capacity: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = q.Close(context.Background()) })
+	failure := errors.New("job cleanup failed")
+	prepared := 0
+	source := httpapi.JobSource{
+		Kind: "fixture", Version: 1,
+		Create: func(context.Context, core.Principal, string, json.RawMessage) (httpapi.JobView, error) {
+			return httpapi.JobView{}, nil
+		},
+		List: func(context.Context, core.Principal, string, int) (httpapi.JobPage, error) {
+			return httpapi.JobPage{}, nil
+		},
+		Get: func(context.Context, core.Principal, string) (httpapi.JobView, error) { return httpapi.JobView{}, nil },
+		Actions: map[string]httpapi.TaskKind{"run": {
+			Prepare: func(context.Context, core.Principal, json.RawMessage) (task.Work, error) {
+				prepared++
+				return task.Work{Run: func(context.Context, func(any)) (any, error) { return nil, nil }, Cleanup: func() error { return failure }}, nil
+			},
+			Project: func(task.Snapshot) (httpapi.TaskValues, error) { return httpapi.TaskValues{}, nil },
+		}},
+	}
+	h, err := httpapi.New(c, httpapi.Options{Authenticate: identity, CursorTTL: time.Minute, Queue: q, MaxTasks: 1, AuthorizeTask: taskPolicy, JobSources: map[string]httpapi.JobSource{"jobs": source}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := operation("jobs.run", map[string]any{})
+	wire(t, jsonCall(t, h, "POST", "/api/v1/jobs/actions", "write-token", input), 500)
+	for _, route := range []string{"/api/v1/jobs/actions", "/api/v1/tasks"} {
+		wire(t, jsonCall(t, h, "POST", route, "write-token", input), 503)
+	}
+	if err := h.Close(context.Background()); prepared != 1 || !errors.Is(err, failure) {
+		t.Fatalf("prepared %d jobs, close error %v", prepared, err)
+	}
+}

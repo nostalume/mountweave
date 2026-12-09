@@ -110,7 +110,7 @@ func (c *Core) Open(ctx context.Context, p Principal, target Address, options Op
 	if options.Mode == LiveEdit {
 		action = WriteAction
 	}
-	u, _, err := c.admit(ctx, p, action, target, lifetime...)
+	u, err := c.admit(ctx, p, action, target, lifetime...)
 	result, err = c.openUse(ctx, p, u, options, err, nil, turn)
 	handoff = err == nil && options.Mode == StreamRead && result.Body != nil
 	return result, err

@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sync"
 	"time"
 
 	core "github.com/nostalume/mountweave"
@@ -134,38 +133,8 @@ func (d *Driver) EnumerateTrash(ctx context.Context, a core.NativeAddress) (core
 	return (listing{d: d}).iterator(ctx), nil
 }
 
-func (s listing) iterator(ctx context.Context) *iterator {
-	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	return &iterator{scan: s, life: life, cancel: cancel}
-}
-
-type iterator struct {
-	mu     sync.Mutex
-	scan   listing
-	life   context.Context
-	cancel context.CancelFunc
-}
-
-func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	items, err := childscan.ReadPage(ctx, i.life, n, i.scan.next)
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-	result := make([]core.Metadata, len(items))
-	for k, item := range items {
-		result[k] = item.meta
-	}
-	return result, err
-}
-
-func (i *iterator) Close() error {
-	i.cancel()
-	i.mu.Lock()
-	i.scan.tokens = childscan.PageTokens{}
-	i.mu.Unlock()
-	return nil
+func (s listing) iterator(ctx context.Context) core.Iterator {
+	return childscan.MapPages(ctx, s.next, func(f item) (core.Metadata, bool) { return f.meta, true })
 }
 
 func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOptions) (core.Opened, error) {

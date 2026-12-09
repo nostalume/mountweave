@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	core "github.com/nostalume/mountweave"
@@ -118,27 +117,14 @@ func (d *Driver) resolve(ctx context.Context, address core.NativeAddress) (item,
 	if err := d.check(ctx, address); err != nil {
 		return item{}, err
 	}
-	parent := item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}
-	if address.Value() == "/" {
-		return parent, nil
-	}
-	for _, name := range strings.Split(strings.TrimPrefix(address.Value(), "/"), "/") {
+	root := item{ID: d.root, meta: core.Metadata{Kind: core.Directory}}
+	return childscan.Resolve(ctx, address.Value(), root, func(ctx context.Context, parent item, name string) (item, error) {
 		if parent.meta.Kind != core.Directory {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
 		scan := listing{driver: d, parent: parent.ID}
-		child, exists, err := childscan.Unique(ctx, name, scan.next, func(f item) (string, string) {
-			return f.ID, f.Name
-		})
-		if err != nil {
-			return item{}, err
-		}
-		if !exists {
-			return item{}, core.Fail(core.NotFound, nil)
-		}
-		parent = child
-	}
-	return parent, nil
+		return childscan.Find(ctx, name, scan.next, func(f item) (string, string) { return f.ID, f.Name })
+	})
 }
 
 func (d *Driver) Stat(ctx context.Context, address core.NativeAddress, selections ...core.ReadSelection) (core.Metadata, error) {
@@ -163,36 +149,8 @@ func (d *Driver) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterat
 	if parent.meta.Kind != core.Directory {
 		return nil, core.Fail(core.NotDirectory, nil)
 	}
-	return &iterator{scan: listing{driver: d, parent: parent.ID}}, nil
-}
-
-type iterator struct {
-	scan   listing
-	closed bool
-}
-
-func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
-	if i.closed {
-		return nil, io.ErrClosedPipe
-	}
-	if n < 1 {
-		return nil, core.Fail(core.InvalidRequest, nil)
-	}
-	items, err := i.scan.next(ctx)
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-	result := make([]core.Metadata, len(items))
-	for k, item := range items {
-		result[k] = item.meta
-	}
-	return result, err
-}
-
-func (i *iterator) Close() error {
-	i.closed = true
-	i.scan.seen = nil
-	return nil
+	scan := listing{driver: d, parent: parent.ID}
+	return childscan.MapPages(ctx, scan.next, func(f item) (core.Metadata, bool) { return f.meta, true }), nil
 }
 
 func (d *Driver) Open(ctx context.Context, address core.NativeAddress, o core.OpenOptions) (core.Opened, error) {

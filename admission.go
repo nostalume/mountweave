@@ -43,7 +43,7 @@ func (c *Core) authorize(ctx context.Context, p Principal, action Action, target
 		return err
 	}
 	c.mu.Lock()
-	at, _, err := c.resolveRequestLocked(ctx, target)
+	at, _, err := c.resolveRequestLocked(ctx, target, false)
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -81,39 +81,38 @@ func (c *Core) authorizeResolved(ctx context.Context, p Principal, action Action
 	return c.authorizeBinding(ctx, p, action, at)
 }
 
-func (c *Core) admit(ctx context.Context, p Principal, action Action, target Address, lifetime ...context.Context) (*use, []string, error) {
+func (c *Core) admit(ctx context.Context, p Principal, action Action, target Address, lifetime ...context.Context) (*use, error) {
 	if c == nil {
-		return nil, nil, Fail(InvalidRequest, nil)
+		return nil, Fail(InvalidRequest, nil)
 	}
 	if err := c.validateInput(ctx, target); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	return c.admitChecked(ctx, p, action, target, lifetime...)
 }
 
 // admitChecked consumes a path already checked at the public boundary.
-func (c *Core) admitChecked(ctx context.Context, p Principal, action Action, target Address, lifetime ...context.Context) (*use, []string, error) {
+func (c *Core) admitChecked(ctx context.Context, p Principal, action Action, target Address, lifetime ...context.Context) (*use, error) {
 	return c.admitAddress(ctx, p, action, target, false, lifetime...)
 }
 
-func (c *Core) admitAddress(ctx context.Context, p Principal, action Action, target Address, allowPrefix bool, lifetime ...context.Context) (*use, []string, error) {
+func (c *Core) admitAddress(ctx context.Context, p Principal, action Action, target Address, allowPrefix bool, lifetime ...context.Context) (*use, error) {
 	if err := c.authorizeChecked(ctx, p, action, target); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	c.mu.Lock()
-	at, names, err := c.resolveRequestLocked(ctx, target)
+	at, _, err := c.resolveRequestLocked(ctx, target, false)
 	c.mu.Unlock()
 	if err != nil || at == nil {
-		return nil, names, observedCause(ctx, err)
+		return nil, observedCause(ctx, err)
 	}
 	if !at.validExtent() {
-		return nil, nil, Fail(InvalidPath, nil)
+		return nil, Fail(InvalidPath, nil)
 	}
 	if at.prefixRange && !allowPrefix {
-		return nil, nil, Fail(UnsupportedOperation, nil)
+		return nil, Fail(UnsupportedOperation, nil)
 	}
-	u, err := c.borrowAuthorized(ctx, p, action, at, lifetime...)
-	return u, nil, err
+	return c.borrowAuthorized(ctx, p, action, at, lifetime...)
 }
 
 // admitAt renews dynamic authority for the captured address without resolving
@@ -160,8 +159,7 @@ func (c *Core) borrowAtLocked(ctx context.Context, at *location, lifetime ...con
 }
 
 func (c *Core) beginChange(ctx context.Context, p Principal, action Action, target Address) (*use, error) {
-	u, _, err := c.admit(ctx, p, action, target)
-	return changeUse(u, err)
+	return changeUse(c.admit(ctx, p, action, target))
 }
 
 func (c *Core) beginChangeAt(ctx context.Context, p Principal, action Action, at *location) (*use, error) {

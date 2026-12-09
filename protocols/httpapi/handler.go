@@ -324,7 +324,7 @@ func (h *Handler) entries(w http.ResponseWriter, r *http.Request, id string, pri
 	}
 	delivered := false
 	// Existing continuations keep their replay token. The first request owns
-	// its cursor until it successfully delivers the token.
+	// its cursor until the response writer accepts the full page.
 	if req.Cursor == "" && page.NextCursor != nil {
 		defer func() {
 			if !delivered {
@@ -343,7 +343,7 @@ func (h *Handler) entries(w http.ResponseWriter, r *http.Request, id string, pri
 		Items           []entryView `json:"items"`
 		NextCursor      *string     `json:"next_cursor"`
 		CursorExpiresAt *time.Time  `json:"cursor_expires_at"`
-	}{items, page.NextCursor, page.CursorExpiresAt}) && ctx.Err() == nil
+	}{items, page.NextCursor, page.CursorExpiresAt})
 	return nil
 }
 func (h *Handler) content(w http.ResponseWriter, r *http.Request, id string, principal core.Principal, target string, conditions httpwire.Conditions) error {

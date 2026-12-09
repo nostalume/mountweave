@@ -107,7 +107,7 @@ func (c *Core) CopyTree(ctx context.Context, p Principal, sourceAddress, targetA
 			targetAction = policy.WriteOptions.action()
 		}
 	}
-	to, _, err := c.admit(ctx, p, targetAction, targetAddress)
+	to, err := c.admit(ctx, p, targetAction, targetAddress)
 	if err != nil {
 		return result, err
 	}

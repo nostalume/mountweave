@@ -163,7 +163,7 @@ func (d *Driver) matchCatalogMembers(tx *bolt.Tx) error {
 }
 
 func (d *Driver) initialize(requireExisting bool) error {
-	return d.db.Update(func(tx *bolt.Tx) error {
+	err := d.db.View(func(tx *bolt.Tx) error {
 		if cfg := tx.Bucket(configKey); cfg != nil && cfg.Get(headerKey) != nil {
 			if err := decode(cfg.Get(headerKey), &d.layout); err != nil {
 				return err
@@ -181,32 +181,39 @@ func (d *Driver) initialize(requireExisting bool) error {
 		if key, _ := tx.Cursor().First(); key != nil {
 			return core.Fail(core.InvalidRequest, errors.New("unrecognized pool database"))
 		}
-		if requireExisting {
-			return os.ErrNotExist
-		}
-		want := layout{
-			Version: poolFormat, Codec: poolCodec, Membership: 1,
-			Data: d.opts.DataShards, Parity: d.opts.ParityShards, ShardBytes: d.opts.ShardBytes,
-		}
-		if len(d.opts.Members) < want.Data+want.Parity {
-			return core.Fail(core.InvalidRequest, errors.New("initial membership cannot satisfy the layout"))
-		}
-		for _, key := range poolBuckets {
-			if _, err := tx.CreateBucket(key); err != nil {
-				return err
-			}
+		return os.ErrNotExist
+	})
+	if err != os.ErrNotExist || requireExisting {
+		return err
+	}
+	// The database writer lock keeps the empty index private until provisioning.
+	d.layout = layout{
+		Version: poolFormat, Codec: poolCodec, Membership: 1,
+		Data: d.opts.DataShards, Parity: d.opts.ParityShards, ShardBytes: d.opts.ShardBytes,
+	}
+	if len(d.opts.Members) < d.layout.Data+d.layout.Parity {
+		return core.Fail(core.InvalidRequest, errors.New("initial membership cannot satisfy the layout"))
+	}
+	return d.db.Update(func(tx *bolt.Tx) error {
+		if err := createIndex(tx, d.layout); err != nil {
+			return err
 		}
 		for _, m := range d.opts.Members {
 			if err := tx.Bucket(membersKey).Put([]byte(m.ID), encode(m.record())); err != nil {
 				return err
 			}
 		}
-		if err := d.matchCatalogMembers(tx); err != nil {
+		return d.matchCatalogMembers(tx)
+	})
+}
+
+func createIndex(tx *bolt.Tx, geometry layout) error {
+	for _, key := range poolBuckets {
+		if _, err := tx.CreateBucket(key); err != nil {
 			return err
 		}
-		d.layout = want
-		return tx.Bucket(configKey).Put(headerKey, encode(want))
-	})
+	}
+	return tx.Bucket(configKey).Put(headerKey, encode(geometry))
 }
 
 func (d *Driver) update(run func(*bolt.Tx) error) error {
@@ -298,12 +305,9 @@ func (d *Driver) putStripe(tx *bolt.Tx, id string, index int64, s stripeRecord, 
 		return core.Fail(core.InvalidUpstreamResponse, nil)
 	}
 	if members := d.active[id]; members != nil {
-		for _, list := range [][]shardRecord{s.Shards, s.Abandoned} {
-			for _, r := range list {
-				if !r.Reclaimed && r.Effect != core.Unchanged {
-					members[r.Member] = true
-				}
-			}
+		// The active generation already recorded members from its previous stripes.
+		for member := range deltas {
+			members[member] = true
 		}
 	}
 	encoded := encode(s)
@@ -313,8 +317,10 @@ func (d *Driver) putStripe(tx *bolt.Tx, id string, index int64, s stripeRecord, 
 	if err := b.Put(stripeKey(index), encoded); err != nil {
 		return err
 	}
-	if err := b.Put(headerKey, encode(u)); err != nil {
-		return err
+	if objects != oldObjects || garbage != oldGarbage {
+		if err := b.Put(headerKey, encode(u)); err != nil {
+			return err
+		}
 	}
 	return queueGarbage(tx, id, u)
 }
@@ -343,22 +349,26 @@ func (d *Driver) stripe(f fileRecord, index int64) (s stripeRecord, err error) {
 		if err := decode(b.Get(stripeKey(index)), &s); err != nil {
 			return err
 		}
-		n, size := d.layout.Data+d.layout.Parity, d.layout.stripeBytes()
-		if index < 0 || index >= f.Stripes || int64(s.Bytes) != min(size, f.Length-index*size) || !d.layout.validWidth(s) || len(s.Shards) != n || s.Membership == 0 {
-			return core.Fail(core.InvalidUpstreamResponse, nil)
-		}
-		domains := make(map[string]bool)
-		for slot, shard := range s.Shards {
-			var member memberRecord
-			if err := decode(tx.Bucket(membersKey).Get([]byte(shard.Member)), &member); err != nil {
-				return err
-			}
-			if member.Removed || domains[member.FailureDomain] || shard.Reclaimed || shard.Effect != core.Applied || shard.Attempt < 0 || shard.Path != shardPath(f.ID, index, slot, shard.Attempt) {
-				return core.Fail(core.InvalidUpstreamResponse, errors.New("invalid shard placement"))
-			}
-			domains[member.FailureDomain] = true
-		}
-		return nil
+		return d.validateStripe(tx, f, index, s)
 	})
 	return
+}
+
+func (d *Driver) validateStripe(tx *bolt.Tx, f fileRecord, index int64, s stripeRecord) error {
+	n, size := d.layout.Data+d.layout.Parity, d.layout.stripeBytes()
+	if index < 0 || index >= f.Stripes || int64(s.Bytes) != min(size, f.Length-index*size) || !d.layout.validWidth(s) || len(s.Shards) != n || s.Membership == 0 {
+		return core.Fail(core.InvalidUpstreamResponse, nil)
+	}
+	domains := make(map[string]bool)
+	for slot, shard := range s.Shards {
+		var member memberRecord
+		if err := decode(tx.Bucket(membersKey).Get([]byte(shard.Member)), &member); err != nil {
+			return err
+		}
+		if member.Removed || domains[member.FailureDomain] || shard.Reclaimed || shard.Effect != core.Applied || shard.Attempt < 0 || shard.Path != shardPath(f.ID, index, slot, shard.Attempt) {
+			return core.Fail(core.InvalidUpstreamResponse, errors.New("invalid shard placement"))
+		}
+		domains[member.FailureDomain] = true
+	}
+	return nil
 }

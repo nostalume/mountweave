@@ -139,7 +139,7 @@ func (c *Core) removeTree(ctx context.Context, p Principal, targetAddress Addres
 		if entry.Kind == Directory {
 			grant = action
 		}
-		root, _, err = c.admit(ctx, p, grant, targetAddress)
+		root, err = c.admit(ctx, p, grant, targetAddress)
 	}
 	if !policy.ContentsOnly {
 		root, err = changeUse(root, err)

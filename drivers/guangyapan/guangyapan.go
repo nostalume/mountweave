@@ -57,7 +57,7 @@ func Open(ctx context.Context, o Options) (*Driver, error) {
 		clientID: o.ClientID, root: o.RootID, limit: o.MaxResponseBytes}
 	var err error
 	if d.root == "" {
-		root := iterator{d: d}
+		root := listing{driver: d}
 		_, err = root.next(ctx)
 		if err == io.EOF {
 			err = nil

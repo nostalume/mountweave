@@ -137,11 +137,14 @@ func (h *Handler) taskAccess(ctx context.Context, p core.Principal, action TaskA
 	return nil
 }
 
-func (h *Handler) reserve() error {
+func (h *Handler) admitWork(queued bool) error {
 	h.tasks.mu.Lock()
 	defer h.tasks.mu.Unlock()
 	if len(h.failed) > 0 {
 		return errTaskCleanup
+	}
+	if !queued {
+		return nil
 	}
 	if len(h.tasks.records)+h.tasks.reserved >= h.options.MaxTasks {
 		var oldest *taskRecord
@@ -192,7 +195,7 @@ func (h *Handler) submit(w http.ResponseWriter, r *http.Request, id string, p co
 		writeProblem(w, r, id, err, nil)
 		return
 	}
-	if err := h.reserve(); err != nil {
+	if err := h.admitWork(true); err != nil {
 		writeDomainProblem(w, r, id, err, nil)
 		return
 	}

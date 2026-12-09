@@ -83,7 +83,7 @@ func (c *Core) discoverTree(ctx context.Context, p Principal, root string, at *l
 				return nil, err
 			}
 			c.mu.Lock()
-			_, names, resolveErr := c.resolveRequestLocked(ctx, Path(visible))
+			_, names, resolveErr := c.resolveRequestLocked(ctx, Path(visible), true)
 			c.mu.Unlock()
 			if resolveErr != nil {
 				return nil, resolveErr
@@ -98,7 +98,7 @@ func (c *Core) discoverTree(ctx context.Context, p Principal, root string, at *l
 					return nil, err
 				}
 				c.mu.Lock()
-				child, _, resolveErr := c.resolveRequestLocked(ctx, Path(target))
+				child, _, resolveErr := c.resolveRequestLocked(ctx, Path(target), false)
 				c.mu.Unlock()
 				if resolveErr != nil {
 					return nil, resolveErr
@@ -147,11 +147,11 @@ func (d *directory) scan(options TreeOptions, visit func(Metadata) error) error 
 			return err
 		}
 		batch, nextErr := scope.Next(u.ctx, MaxPage)
-		if nextErr != nil && !errors.Is(nextErr, io.EOF) {
+		if nextErr != nil && nextErr != io.EOF {
 			return nextErr
 		}
 		// Empty nonterminal pages consume work too; they cannot evade budgets.
-		if len(batch) == 0 && !errors.Is(nextErr, io.EOF) {
+		if len(batch) == 0 && nextErr != io.EOF {
 			count++
 		} else {
 			count += len(batch)
@@ -183,7 +183,7 @@ func (d *directory) scan(options TreeOptions, visit func(Metadata) error) error 
 				}
 			}
 		}
-		if errors.Is(nextErr, io.EOF) {
+		if nextErr == io.EOF {
 			if err := u.ctx.Err(); err != nil {
 				return err
 			}
@@ -196,10 +196,10 @@ func (d *directory) scan(options TreeOptions, visit func(Metadata) error) error 
 // adds no StatAction requirement. Execution keeps its own admission and native
 // condition checks; this observation is never a later mutation's version guard.
 func (c *Core) inspectTree(ctx context.Context, p Principal, target Address, fileAction, directoryAction Action, version Version) (*use, Entry, error) {
-	u, _, err := c.admit(ctx, p, fileAction, target)
+	u, err := c.admit(ctx, p, fileAction, target)
 	action := fileAction
 	if CodeOf(err) == PermissionDenied && fileAction != directoryAction {
-		u, _, err = c.admit(ctx, p, directoryAction, target)
+		u, err = c.admit(ctx, p, directoryAction, target)
 		action = directoryAction
 	}
 	if err != nil {

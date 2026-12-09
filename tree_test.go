@@ -505,7 +505,16 @@ func (d *removalReader) OpenDirectory(ctx context.Context, nameAddress core.Nati
 type removalScope struct {
 	core.DirectoryScope
 	remove   func(context.Context, string, core.RemoveOptions) (core.Change, error)
+	nextErr  error
 	closeErr error
+}
+
+func (s *removalScope) Next(ctx context.Context, n int) ([]core.Metadata, error) {
+	items, err := s.DirectoryScope.Next(ctx, n)
+	if err == io.EOF && s.nextErr != nil {
+		err = errors.Join(err, s.nextErr)
+	}
+	return items, err
 }
 
 func (s *removalScope) RemoveChild(ctx context.Context, name string, options core.RemoveOptions) (core.Change, error) {
@@ -738,7 +747,7 @@ func TestStrictTreeRemoval(t *testing.T) {
 }
 
 func TestTreeRemovalEffectsAndCleanup(t *testing.T) {
-	for _, mode := range []string{"cancel", "retire", "close-fault", "prepare", "read-only", "permission", "rebind"} {
+	for _, mode := range []string{"cancel", "retire", "close-fault", "prepare", "scan-fault", "read-only", "permission", "rebind"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			if err := os.Mkdir(filepath.Join(root, "tree"), 0700); err != nil {
@@ -793,6 +802,9 @@ func TestTreeRemovalEffectsAndCleanup(t *testing.T) {
 				}
 				if mode == "read-only" {
 					return struct{ core.DirectoryScope }{scope}, nil
+				}
+				if mode == "scan-fault" && name == "/tree" {
+					return &removalScope{DirectoryScope: scope, nextErr: fault}, nil
 				}
 				if name != "/tree/left" && name != "/tree/right" {
 					return scope, nil
@@ -876,14 +888,14 @@ func TestTreeRemovalEffectsAndCleanup(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("tree deletion did not finish")
 			}
-			if mode == "read-only" || mode == "permission" || mode == "rebind" || mode == "prepare" {
+			if mode == "read-only" || mode == "permission" || mode == "rebind" || mode == "prepare" || mode == "scan-fault" {
 				want := core.UnsupportedOperation
 				switch mode {
 				case "permission":
 					want = core.PermissionDenied
 				case "rebind":
 					want = core.MountUnavailable
-				case "prepare":
+				case "prepare", "scan-fault":
 					want = core.CodeOf(fault)
 				}
 				wantRows := 0
@@ -892,6 +904,9 @@ func TestTreeRemovalEffectsAndCleanup(t *testing.T) {
 				}
 				if len(got.rows.Items) != wantRows || core.CodeOf(got.err) != want || (mode == "prepare" && (!errors.Is(got.err, fault) || got.rows.Items[0].Phase != core.ReadPhase)) {
 					t.Fatal(got)
+				}
+				if mode == "scan-fault" && (!errors.Is(got.err, fault) || got.rows.Change.Effect != core.Unchanged) {
+					t.Fatal("incomplete enumeration changed the tree", got)
 				}
 				for _, name := range names {
 					if _, err := os.Stat(filepath.Join(root, "tree", filepath.FromSlash(name))); err != nil {

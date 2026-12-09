@@ -6,7 +6,6 @@ import (
 	"errors"
 
 	core "github.com/nostalume/mountweave"
-	bolt "go.etcd.io/bbolt"
 )
 
 // Repair verifies committed stripes and restores missing/corrupt shards onto
@@ -34,24 +33,16 @@ func (d *Driver) repair(o *operation, limit int, cursor *scanCursor) (result Mai
 		if err = o.ctx.Err(); err != nil {
 			break
 		}
-		work, found, scanErr := d.liveStripe(cursor)
+		work, found, scanErr := d.nextStripe(cursor, RepairWork)
+		if found {
+			result.Visited++
+		}
 		if scanErr != nil || !found {
 			err = scanErr
 			break
 		}
-		result.Visited++
 		if !work.Live {
 			continue
-		}
-		// Validate recorded placement before making native requests.
-		var f fileRecord
-		err = d.db.View(func(tx *bolt.Tx) error { return decode(tx.Bucket(filesKey).Get([]byte(work.ID)), &f) })
-		if err != nil {
-			break
-		}
-		work.Stripe, err = d.stripe(f, work.Index)
-		if err != nil {
-			break
 		}
 		if buffers == nil {
 			if err = d.reserve(o.ctx, d.layout.ShardBytes); err != nil {
@@ -64,27 +55,24 @@ func (d *Driver) repair(o *operation, limit int, cursor *scanCursor) (result Mai
 			err = loadErr
 			break
 		}
-		exclude := make(map[string]bool)
-		for slot, failure := range failures {
-			// Missing/corrupt objects do not alone make an attached root unwritable.
-			if failure != nil && core.CodeOf(failure) != core.NotFound && core.CodeOf(failure) != core.InvalidUpstreamResponse {
-				exclude[work.Stripe.Shards[slot].Member] = true
-			}
-		}
-		width := d.layout.shardWidth(work.Stripe)
+		// With one parity shard, a verified stripe has at most one failed slot.
 		for slot, failure := range failures {
 			if failure == nil {
 				continue
 			}
-			changed, placeErr := d.placeShard(o, &work, slot, buffers[slot][:width], exclude, false)
+			var exclude map[string]bool
+			// Missing/corrupt objects do not alone make an attached root unwritable.
+			if code := core.CodeOf(failure); code != core.NotFound && code != core.InvalidUpstreamResponse {
+				exclude = map[string]bool{work.Stripe.Shards[slot].Member: true}
+			}
+			payload := buffers[slot][:d.layout.shardWidth(work.Stripe)]
+			changed, placeErr := d.placeShard(o, &work, slot, payload, exclude, false)
 			if changed {
 				result.Changed++
-				result.Bytes += int64(width)
+				result.Bytes += int64(len(payload))
 			}
-			if placeErr != nil {
-				err = placeErr
-				break
-			}
+			err = placeErr
+			break
 		}
 		if err != nil {
 			break

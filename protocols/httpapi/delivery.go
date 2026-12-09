@@ -173,6 +173,10 @@ func (h *Handler) operation(w http.ResponseWriter, r *http.Request, id string, p
 		writeProblem(w, r, id, core.Fail(core.InvalidRequest, nil), nil)
 		return
 	}
+	if err := h.admitWork(false); err != nil {
+		writeDomainProblem(w, r, id, err, nil)
+		return
+	}
 	work, err := kind.Prepare(r.Context(), p, request.Input)
 	if err != nil {
 		var result any

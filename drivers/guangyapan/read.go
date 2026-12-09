@@ -70,61 +70,35 @@ func (d *Driver) page(ctx context.Context, parent string, index int64) ([]item, 
 	return result.List, *result.Total, nil
 }
 
-type iterator struct {
-	d            *Driver
-	parent       string
-	index        int64
-	done, closed bool
+type listing struct {
+	driver *Driver
+	parent string
+	index  int64
+	done   bool
 }
 
-func (i *iterator) next(ctx context.Context) ([]item, error) {
-	if i.done {
+func (l *listing) next(ctx context.Context) ([]item, error) {
+	if l.done {
 		return nil, io.EOF
 	}
-	entries, total, err := i.d.page(ctx, i.parent, i.index)
+	entries, total, err := l.driver.page(ctx, l.parent, l.index)
 	if err != nil {
 		return nil, err
 	}
 	pageSize := int64(nativePageSize)
-	if i.d.website != nil {
+	if l.driver.website != nil {
 		pageSize = websitePageSize
 	}
-	remaining := max(0, total-i.index*pageSize)
+	remaining := max(0, total-l.index*pageSize)
 	if int64(len(entries)) != min(remaining, pageSize) {
 		return nil, core.Fail(core.InvalidUpstreamResponse, errors.New("Guangya Pan page did not match its total"))
 	}
-	i.index++
-	i.done = remaining <= pageSize
-	if i.done {
+	l.index++
+	l.done = remaining <= pageSize
+	if l.done {
 		return entries, io.EOF
 	}
 	return entries, nil
-}
-
-func (i *iterator) Next(ctx context.Context, n int) ([]core.Metadata, error) {
-	if i.closed {
-		return nil, io.ErrClosedPipe
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if n < 1 {
-		return nil, core.Fail(core.InvalidRequest, nil)
-	}
-	entries, err := i.next(ctx)
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-	out := make([]core.Metadata, len(entries))
-	for k, f := range entries {
-		out[k] = f.metadata()
-	}
-	return out, err
-}
-
-func (i *iterator) Close() error {
-	i.closed = true
-	return nil
 }
 
 func (d *Driver) resolve(ctx context.Context, a core.NativeAddress) (item, error) {
@@ -141,7 +115,7 @@ func (d *Driver) resolve(ctx context.Context, a core.NativeAddress) (item, error
 		if parent.Type != 2 {
 			return item{}, core.Fail(core.NotDirectory, nil)
 		}
-		scan := iterator{d: d, parent: parent.ID}
+		scan := listing{driver: d, parent: parent.ID}
 		return childscan.Find(ctx, name, scan.next, func(f item) (string, string) { return f.ID, f.Name })
 	})
 }
@@ -175,7 +149,8 @@ func (d *Driver) Enumerate(ctx context.Context, q core.NativeQuery) (core.Iterat
 	if f.Type != 2 {
 		return nil, core.Fail(core.NotDirectory, nil)
 	}
-	return &iterator{d: d, parent: f.ID}, nil
+	scan := listing{driver: d, parent: f.ID}
+	return childscan.MapPages(ctx, scan.next, func(f item) (core.Metadata, bool) { return f.metadata(), true }), nil
 }
 
 func (d *Driver) Open(ctx context.Context, a core.NativeAddress, o core.OpenOptions) (core.Opened, error) {

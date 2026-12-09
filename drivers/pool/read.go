@@ -93,6 +93,7 @@ type body struct {
 	file                  fileRecord
 	position, end, loaded int64
 	buffers, shards       [][]byte
+	failures              []error
 	closed                bool
 	stop                  func() bool
 	terminal              error
@@ -115,7 +116,7 @@ func (b *body) Close() error {
 func (b *body) unbuffer() {
 	if b.buffers != nil {
 		b.op.d.release(len(b.buffers[0]))
-		b.buffers, b.shards = nil, nil
+		b.buffers, b.shards, b.failures = nil, nil, nil
 	}
 	b.loaded = -1
 }
@@ -203,6 +204,7 @@ func (b *body) read(ctx context.Context, p []byte) (int, error) {
 			}
 			b.buffers = d.buffers(width)
 			b.shards = make([][]byte, len(b.buffers))
+			b.failures = make([]error, len(b.buffers))
 		}
 		if err := b.load(ctx, s, index*stripeBytes, width); err != nil {
 			b.terminal = err
@@ -225,7 +227,8 @@ func (b *body) load(ctx context.Context, s stripeRecord, start int64, width int)
 	}
 	first := int((b.position - start) / int64(width))
 	last := int((min(b.end, start+int64(s.Bytes)-1) - start) / int64(width))
-	failures := make([]error, len(s.Shards))
+	failures := b.failures
+	clear(failures)
 	fetch := func(i int) {
 		if err := d.readShard(ctx, s.Shards[i], b.buffers[i]); err != nil {
 			failures[i] = err

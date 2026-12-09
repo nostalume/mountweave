@@ -1205,4 +1205,13 @@ func TestCursorLifetimeBelongsToEnumeration(t *testing.T) {
 	if err = c.ReleaseCursor(context.Background(), "alice", req.Cursor); err != nil || iterator.closed.Load() != 1 {
 		t.Fatal("releasing terminal replay repeated Close", err)
 	}
+	fault := errors.New("native page validation failed")
+	iterator = &controlledIterator{next: func(context.Context, int) ([]core.Metadata, error) {
+		return []core.Metadata{{Name: "unverified", Kind: core.File}}, errors.Join(io.EOF, fault)
+	}}
+	req.Cursor, req.CursorTTL = "", time.Minute
+	page, err = c.List(context.Background(), "alice", req)
+	if !errors.Is(err, fault) || len(page.Items) != 0 || page.NextCursor != nil {
+		t.Fatal("native failure became terminal success", page, err)
+	}
 }
